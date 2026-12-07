@@ -1,0 +1,95 @@
+{
+  "name": "yxdkp-terminal",
+  "version": "1.0.2",
+  "description": "Yxdkp Terminal — desktop workstation for Binance perpetual futures, market news and research",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.mjs",
+  "author": "Yxdkp",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "app": "electron .",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win",
+    "dist": "npm run dist:mac && npm run dist:win"
+  },
+  "dependencies": {
+    "https-proxy-agent": "9.1.0",
+    "socks-proxy-agent": "10.1.0",
+    "undici": "8.14.1",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.yxdkp.terminal",
+    "afterSign": "build/verify-mac-release.cjs",
+    "productName": "Yxdkp Terminal",
+    "copyright": "Copyright © 2026 Yxdkp",
+    "asar": true,
+    "asarUnpack": [
+      "server.mjs",
+      "src/**/*",
+      "public/**/*"
+    ],
+    "directories": {
+      "output": "../dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "build/icon.png",
+      "server.mjs",
+      "src/**/*",
+      "public/**/*",
+      "package.json",
+      "node_modules/**/*"
+    ],
+    "mac": {
+      "category": "public.app-category.finance",
+      "icon": "build/icon.icns",
+      "type": "distribution",
+      "identity": "Developer ID Application",
+      "forceCodeSigning": true,
+      "hardenedRuntime": true,
+      "notarize": true,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        }
+      ]
+    },
+    "dmg": {
+      "sign": true,
+      "artifactName": "Yxdkp-Terminal-${version}-mac-${arch}.dmg",
+      "title": "Yxdkp Terminal ${version}"
+    },
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "toolsets": {
+      "nsis": "1.2.1"
+    },
+    "nsis": {
+      "artifactName": "Yxdkp-Terminal-${version}-win-x64-setup.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "Yxdkp Terminal"
+    }
+  }
+}
