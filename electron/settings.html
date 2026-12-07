@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>客户端设置 — Yxdkp Terminal</title>
+    <style>
+      :root {
+        --bg: #0b0b0e;
+        --panel: #131318;
+        --panel-2: #191921;
+        --border: #272733;
+        --border-hi: #3a3a4b;
+        --text: #ececf1;
+        --muted: #9395a5;
+        --accent: #e5293e;
+        --accent-soft: rgba(229, 41, 62, 0.14);
+        --up: #1cc88a;
+        --warn: #f5a524;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+        font-size: 13px;
+        line-height: 1.5;
+        user-select: none;
+      }
+      .wrap {
+        padding: 18px 20px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 12px;
+      }
+      .head h1 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+      .ver {
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--muted);
+        padding: 2px 7px;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        background: var(--panel);
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 13px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .card-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--text);
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      .radio-group {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .radio-opt {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding: 9px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--panel-2);
+        cursor: pointer;
+        transition: border-color 0.15s, background 0.15s;
+      }
+      .radio-opt:hover { border-color: var(--border-hi); }
+      .radio-opt input { position: absolute; opacity: 0; pointer-events: none; }
+      .radio-opt.active {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .radio-opt strong { font-size: 12.5px; font-weight: 600; }
+      .radio-opt span { font-size: 11px; color: var(--muted); }
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .field label {
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .field input[type="text"] {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--border-hi);
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--mono);
+        font-size: 12px;
+        outline: none;
+        user-select: text;
+      }
+      .field input[type="text"]:focus { border-color: var(--accent); }
+      .field input[type="text"]:disabled { opacity: 0.45; cursor: not-allowed; }
+      .hint {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .status-line {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11.5px;
+        color: var(--muted);
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 7px 10px;
+      }
+      .mono { font-family: var(--mono); color: var(--text); user-select: text; word-break: break-all; }
+      .test-results {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 2px;
+      }
+      .probe-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11.5px;
+        padding: 6px 9px;
+        border-radius: 5px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+      }
+      .probe-ok { color: var(--up); font-family: var(--mono); }
+      .probe-err { color: var(--accent); font-family: var(--mono); }
+      .msg {
+        font-size: 12px;
+        min-height: 18px;
+      }
+      .msg.ok { color: var(--up); }
+      .msg.err { color: var(--accent); }
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-top: 4px;
+      }
+      .btn-row { display: flex; gap: 8px; }
+      button {
+        padding: 7px 14px;
+        border-radius: 6px;
+        border: 1px solid var(--border-hi);
+        background: var(--panel-2);
+        color: var(--text);
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.15s, border-color 0.15s;
+      }
+      button:hover:not(:disabled) { border-color: var(--text); }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      .btn-primary:hover:not(:disabled) {
+        background: #f0354b;
+        border-color: #f0354b;
+      }
+      .btn-sm { padding: 4px 10px; font-size: 11.5px; flex-shrink: 0; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="head">
+        <h1>客户端网络与本地数据设置</h1>
+        <span id="versionBadge" class="ver">v--</span>
+      </div>
+
+      <section class="card">
+        <div class="card-title">网络代理（纯本地直连数据源）</div>
+        <div class="radio-group" id="modeGroup">
+          <label class="radio-opt" data-mode="system">
+            <input type="radio" name="proxyMode" value="system" />
+            <strong>跟随系统</strong>
+            <span>自动读取系统代理 / 环境变量</span>
+          </label>
+          <label class="radio-opt" data-mode="manual">
+            <input type="radio" name="proxyMode" value="manual" />
+            <strong>手动代理</strong>
+            <span>指定 HTTP 或 SOCKS5 地址</span>
+          </label>
+          <label class="radio-opt" data-mode="direct">
+            <input type="radio" name="proxyMode" value="direct" />
+            <strong>强制直连</strong>
+            <span>忽略系统与环境变量代理</span>
+          </label>
+        </div>
+
+        <div class="field">
+          <label for="proxyUrl">代理服务器地址（手动模式）</label>
+          <input
+            id="proxyUrl"
+            type="text"
+            placeholder="例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div class="hint">支持 http://、https://、socks5://。保存后立即重连行情与快讯，无需重启客户端。</div>
+        </div>
+
+        <div class="status-line">
+          <span>当前生效路由</span>
+          <span id="effectiveProxy" class="mono">--</span>
+        </div>
+
+        <div id="testResults" class="test-results" hidden></div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">本地存储（100% 仅保存在本机）</div>
+        <div class="status-line">
+          <span id="dataDirText" class="mono">--</span>
+          <button id="openDataDirBtn" type="button" class="btn-sm">打开目录</button>
+        </div>
+        <div class="hint">自选、组合、价格预警、阅读队列与快讯缓存均存在上述本地目录，不连接任何中转或账号服务器，升级覆盖安装不会清除数据。</div>
+      </section>
+
+      <div id="statusMsg" class="msg" role="status"></div>
+
+      <div class="footer">
+        <button id="testBtn" type="button">测试连通性</button>
+        <div class="btn-row">
+          <button id="cancelBtn" type="button">关闭</button>
+          <button id="saveBtn" type="button" class="btn-primary">保存并生效</button>
+        </div>
+      </div>
+    </div>
+    <script src="./settings.js"></script>
+  </body>
+</html>
