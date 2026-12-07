@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="black-red" data-mode="client">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Yxdkp Terminal</title>
+    <link rel="icon" type="image/png" sizes="48x48" href="/yxdkp-icon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/yxdkp-touch.png" />
+    <link rel="stylesheet" href="/css/terminal.css" />
+    <script src="/vendor/lightweight-charts.standalone.production.js"></script>
+  </head>
+  <body>
+    <div class="terminal-root" id="appRoot">
+      <!-- ═══════ ROW 1: 32px 极简机构顶栏（品牌 + 命令行 + 页签 + 实时遥测） ═══════ -->
+      <header class="hdr-bar">
+        <div class="hdr-brand">
+          <img class="hdr-public-icon" src="/yxdkp-icon.png" width="22" height="22" alt="" />
+          <strong class="hdr-logo">Yxdkp terminal</strong>
+          <span class="hdr-priv">DESKTOP</span>
+        </div>
+
+        <div class="hdr-cmd">
+          <span class="cmd-prompt">YX&gt;</span>
+          <input
+            id="commandInput"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="搜索标的 / 输入命令…"
+          />
+          <button id="commandRun" class="btn-go">&lt;GO&gt;</button>
+          <button id="cmdPaletteBtn" class="btn-micro" title="搜索全部 818 币安永续合约">⌘K</button>
+        </div>
+
+        <nav class="hdr-tabs" id="workspaceTabs" role="tablist" aria-label="主工作区">
+          <button class="ws-tab active" role="tab" data-page="overview" aria-selected="true"><kbd>1</kbd><span data-i18n="nav.overview">驾驶舱</span></button>
+          <button class="ws-tab" role="tab" data-page="markets" aria-selected="false"><kbd>2</kbd><span data-i18n="nav.markets">行情矩阵</span></button>
+          <button class="ws-tab" role="tab" data-page="news" aria-selected="false"><kbd>3</kbd><span data-i18n="nav.news">快讯电报</span></button>
+          <button class="ws-tab" role="tab" data-page="scan" aria-selected="false"><kbd>4</kbd><span data-i18n="nav.scan">周期扫描</span></button>
+          <button class="ws-tab" role="tab" data-page="signal" aria-selected="false"><kbd>5</kbd><span data-i18n="nav.signal">交易信号</span></button>
+          <button class="ws-tab" role="tab" data-page="risk" aria-selected="false"><kbd>6</kbd><span data-i18n="nav.risk">风险预警</span></button>
+          <button class="ws-tab" role="tab" data-page="portfolio" aria-selected="false"><kbd>7</kbd><span data-i18n="nav.portfolio">组合宏观</span></button>
+        </nav>
+
+        <div class="hdr-telemetry">
+          <span id="hdrBreadth" class="t-pill" title="市场宽度">--</span>
+          <span id="hdrRisk" class="t-pill" title="风险温度">RISK --</span>
+          <span id="regimeChip" class="t-pill">--</span>
+          <button id="sourcesDrawerBtn" class="t-pill clickable" title="数据源健康监控">
+            <i id="sseDot" class="pulse-dot"></i>
+            <span id="sourceStatus">--/--</span>
+            <span id="feedLatency" class="muted">--</span>
+          </button>
+          <span id="liveClock" class="live-clock">--:--:--</span>
+          <button id="audioToggle" class="btn-icon" title="预警提示音">♪</button>
+          <button id="readingQueueBtn" class="btn-icon" title="阅读队列">★<em id="rqBadge" class="badge-dot" hidden>0</em></button>
+          <select id="themeSelect" class="mini-select theme-select" aria-label="配色主题" title="配色主题（T）">
+            <option value="black-red" selected>黑红</option>
+            <option value="dark">经典深色</option>
+            <option value="light">浅色</option>
+          </select>
+          <button id="desktopSettingsBtn" class="btn-icon" title="客户端设置（代理）" hidden>⚙</button>
+          <button id="refreshBtn" class="btn-icon" title="强制刷新 (R)">↻</button>
+          <button id="shortcutBtn" class="btn-icon" title="快捷键 (?)">?</button>
+        </div>
+      </header>
+
+      <!-- ═══════ ROW 2: 24px 实时无缝滚动行情带 ═══════ -->
+      <section class="ticker-tape" aria-label="核心行情带">
+        <div id="tickerTape" class="ticker-track">正在同步币安永续实时流…</div>
+      </section>
+
+      <!-- ════════════════════════════════════════════════════════════════
+           1. LIVE DESK 机构驾驶舱（全屏 1px 无缝三栏拼贴，93% 有效视野）
+           ════════════════════════════════════════════════════════════════ -->
+      <section class="ws-panel desk-panel" data-panel="overview" id="panel-overview">
+        <div class="desk-grid">
+          <!-- 左栏：多资产实时行情监控表 -->
+          <div class="pane desk-left">
+            <div class="pane-head">
+              <div class="pane-title"><span>MULTI-ASSET QUOTE</span><span id="deskCount" class="muted">--</span></div>
+              <input id="deskFilterInput" class="micro-search" placeholder="过滤代码/名称…" autocomplete="off" />
+            </div>
+            <div class="desk-cat-bar" id="deskCatTabs">
+              <button class="dcat active" aria-pressed="true" data-dcat="all">全部</button>
+              <button class="dcat" aria-pressed="false" data-dcat="pins">★关注<em id="deskPinsBadge" class="dcat-count"></em></button>
+              <button class="dcat" aria-pressed="false" data-dcat="crypto">加密</button>
+              <button class="dcat" aria-pressed="false" data-dcat="stocks">美股</button>
+              <button class="dcat" aria-pressed="false" data-dcat="metals">金属</button>
+              <button class="dcat" aria-pressed="false" data-dcat="energy">能源</button>
+              <button class="dcat" aria-pressed="false" data-dcat="apac">亚太/IPO</button>
+              <button class="dcat" aria-pressed="false" data-dcat="fx">外汇</button>
+            </div>
+            <div class="pins-toolbar" id="deskPinsToolbar" hidden>
+              <div class="pins-add-wrap">
+                <input
+                  id="pinAddInput"
+                  class="pins-add-input"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="+ 搜 818 合约添加到自选 (如 PEPE/SOL/NVDA)…"
+                />
+                <div id="pinAddDropdown" class="pins-add-dropdown" hidden></div>
+              </div>
+              <div class="pins-toolbar-actions">
+                <button id="pinResetBtn" type="button" class="btn-micro" title="恢复默认推荐自选">默认</button>
+                <button id="pinClearBtn" type="button" class="btn-micro danger-micro" title="清空全部自选">清空</button>
+              </div>
+            </div>
+            <div class="pane-scroll" id="deskQuoteTableWrap">
+              <table class="dense-table">
+                <thead>
+                  <tr>
+                    <th>标的</th>
+                    <th class="text-right">最新价</th>
+                    <th class="text-right">24H%</th>
+                    <th class="text-right">费率</th>
+                  </tr>
+                </thead>
+                <tbody id="deskQuoteBody"></tbody>
+              </table>
+              <div class="empty-msg" id="deskQuoteEmpty" hidden></div>
+            </div>
+          </div>
+
+          <!-- 中栏：核心主图（上） + 三拼贴盘口/逐笔/情绪（下） -->
+          <div class="desk-center">
+            <!-- 交互式 K 线图、成交量和均线 -->
+            <div class="pane desk-chart-pane" id="deskChartPane">
+              <div class="chart-topbar">
+                <div class="chart-sym-block">
+                  <strong id="deskSym" class="desk-sym">BTCUSDT</strong>
+                  <span id="deskName" class="desk-name">比特币</span>
+                  <span id="deskSourceTag" class="tag perp">BINANCE PERP</span>
+                  <strong id="deskPrice" class="desk-price">--</strong>
+                  <span id="deskChange" class="desk-chg">--</span>
+                </div>
+                <div class="chart-meta-strip">
+                  <span>H/L <strong id="deskHL" class="mono">--</strong></span>
+                  <span>VOL <strong id="deskVol" class="mono">--</strong></span>
+                  <span>BASIS <strong id="deskBasis" class="mono">--</strong></span>
+                  <span>FUND <strong id="deskFund" class="mono">--</strong></span>
+                  <span>NEXT <strong id="deskFundCd" class="mono tone-amber">--:--:--</strong></span>
+                </div>
+                <div class="chart-tools">
+                  <div class="iv-group" id="deskIntervals">
+                    <button class="iv-btn" data-div="1m">1m</button>
+                    <button class="iv-btn" data-div="5m">5m</button>
+                    <button class="iv-btn" data-div="15m">15m</button>
+                    <button class="iv-btn" data-div="1h">1H</button>
+                    <button class="iv-btn active" data-div="4h">4H</button>
+                    <button class="iv-btn" data-div="1d">1D</button>
+                    <button class="iv-btn" data-div="1w">1W</button>
+                  </div>
+                  <button id="deskToggleVol" class="iv-btn active" aria-pressed="true">成交量</button>
+                  <button id="deskToggleMa" class="iv-btn active" aria-pressed="true" title="EMA 20 / 50">均线</button>
+                  <button id="deskPinBtn" class="iv-btn" title="关注/取消关注">★</button>
+                  <button id="deskFullscreenBtn" class="iv-btn" title="全屏放大图表">⤢</button>
+                  <button id="deskDeepBtn" class="btn-go">研判</button>
+                </div>
+              </div>
+              <div class="tv-stage">
+                <div class="tv-left-tools" id="tvDrawTools" aria-label="画线工具栏">
+                  <button class="tv-tool active" data-tool="cursor" title="十字光标 / 拖拽平移">✛</button>
+                  <button class="tv-tool" data-tool="hline" title="水平支撑/阻力线（点击图表放置）">―</button>
+                  <button class="tv-tool" data-tool="trend" title="趋势线（依次点击两点连线）">╱</button>
+                  <button class="tv-tool" data-tool="measure" title="测距尺（依次点击两点测涨跌幅）">📏</button>
+                  <div class="tv-tool-sep"></div>
+                  <button class="tv-tool" data-tool="fit" title="自动适配视图">⊡</button>
+                  <button class="tv-tool" data-tool="clear" title="清空所有画线">✕</button>
+                </div>
+                <div class="tv-canvas-host">
+                  <div id="deskChartHud" class="tv-floating-hud">加载币安永续 K 线中…</div>
+                  <div id="deskChartMount" class="tv-chart-mount"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 下半：三拼贴机构微观结构（L2 盘口 | 逐笔成交流 | 多空情绪 & OI 曲线） -->
+            <div class="desk-micro-grid">
+              <!-- L2 Order Book -->
+              <div class="pane micro-pane">
+                <div class="pane-head">
+                  <div class="pane-title"><span>L2 盘口深度 ORDER BOOK</span></div>
+                  <span id="obSpread" class="mono muted">SPREAD --</span>
+                </div>
+                <div class="ob-imbalance-wrap">
+                  <span id="obBidPct" class="up mono">50%</span>
+                  <div class="ob-imbalance-bar"><div id="obBidFill" class="ob-bid-fill" style="width:50%"></div></div>
+                  <span id="obAskPct" class="down mono">50%</span>
+                </div>
+                <div class="ob-head"><span>价格</span><span>数量</span><span>累计</span></div>
+                <div id="obAsks" class="ob-side"></div>
+                <div id="obMid" class="ob-mid-bar">--</div>
+                <div id="obBids" class="ob-side"></div>
+              </div>
+
+              <!-- Live Trade Tape -->
+              <div class="pane micro-pane">
+                <div class="pane-head">
+                  <div class="pane-title"><span>逐笔成交 LIVE TAPE</span></div>
+                  <span id="tapeStats" class="mono muted">2S LIVE</span>
+                </div>
+                <div class="tape-head"><span>时间</span><span>价格</span><span>数量</span><span>金额</span></div>
+                <div id="liveTapeBody" class="pane-scroll tape-rows"></div>
+              </div>
+
+              <!-- Derivatives Sentiment & OI Sparkline -->
+              <div class="pane micro-pane">
+                <div class="pane-head">
+                  <div class="pane-title"><span>衍生品情绪 DERIVATIVES</span></div>
+                  <span id="sentOIVal" class="mono tone-amber">OI --</span>
+                </div>
+                <div class="sent-body">
+                  <div class="ratio-block">
+                    <div class="ratio-lbl"><span>大户持仓多空比 TOP L/S</span><strong id="sentTopVal" class="mono">--</strong></div>
+                    <div class="ratio-bar"><div id="sentTopBar" class="ratio-fill" style="width:50%"></div></div>
+                  </div>
+                  <div class="ratio-block">
+                    <div class="ratio-lbl"><span>全市场多空人数比 GLOBAL L/S</span><strong id="sentGlobVal" class="mono">--</strong></div>
+                    <div class="ratio-bar"><div id="sentGlobBar" class="ratio-fill" style="width:50%"></div></div>
+                  </div>
+                  <div class="ratio-block">
+                    <div class="ratio-lbl"><span>主动买卖量比 TAKER B/S</span><strong id="sentTakerVal" class="mono">--</strong></div>
+                    <div class="ratio-bar"><div id="sentTakerBar" class="ratio-fill" style="width:50%"></div></div>
+                  </div>
+                  <div class="oi-spark-head"><span>24H 持仓量趋势 OI (1H)</span><span id="sentDivTag" class="muted">--</span></div>
+                  <canvas id="oiSparkCanvas" class="oi-spark-canvas" width="260" height="58"></canvas>
+                  <div id="deskQuickStats" class="quick-stats-row"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右栏：风险热力（上） + 极密电报快讯（中） + 818异动/费率/日历（下） -->
+          <div class="desk-right">
+            <div class="pane right-top">
+              <div class="pane-head">
+                <div class="pane-title"><span>RISK &amp; SECTOR HEATMAP</span></div>
+                <span id="riskLevelTag" class="tag">--</span>
+              </div>
+              <div id="riskRadar" class="radar-mini-grid"></div>
+              <div id="overviewSectorHeat" class="treemap-mini"></div>
+            </div>
+
+            <div class="pane right-news">
+              <div class="pane-head">
+                <div class="pane-title"><span>实时快讯 WIRE</span><span id="deskNewsCount" class="muted">--</span></div>
+                <a href="#news" class="link-amber" data-goto="news">全屏电报 →</a>
+              </div>
+              <div id="overviewNews" class="pane-scroll news-compact"><div class="empty-msg">正在加载快讯…</div></div>
+            </div>
+
+            <div class="pane right-bottom">
+              <div class="pane-head">
+                <div class="mini-tabs" id="rightRadarTabs">
+                  <button class="mtab active" data-rtab="gainers">领涨</button>
+                  <button class="mtab" data-rtab="losers">领跌</button>
+                  <button class="mtab" data-rtab="funding">费率极值</button>
+                  <button class="mtab" data-rtab="volume">成交额</button>
+                  <button class="mtab" data-rtab="calendar">日历</button>
+                  <button class="mtab" data-rtab="brief">简报</button>
+                </div>
+                <span id="universeCount" class="mono muted">818</span>
+              </div>
+              <div id="rightRadarBody" class="pane-scroll"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════════════════════════════════════════
+           2. 行情矩阵工作区（全宽机构表格 + 24H区间微条 + 成交额背景条）
+           ════════════════════════════════════════════════════════════════ -->
+      <section class="ws-panel std-panel" data-panel="markets" id="panel-markets" hidden>
+        <div class="pane">
+          <div class="toolbar-row">
+            <div class="tab-pills" id="marketGroupTabs">
+              <button class="pill active" data-filter="all">全部 <kbd>F1</kbd></button>
+              <button class="pill" data-filter="geo">地缘 <kbd>F2</kbd></button>
+              <button class="pill" data-filter="metals">贵金属 <kbd>F3</kbd></button>
+              <button class="pill" data-filter="energy">能源 <kbd>F4</kbd></button>
+              <button class="pill" data-filter="crypto">加密 <kbd>F5</kbd></button>
+              <button class="pill" data-filter="stocks">美股 <kbd>F6</kbd></button>
+              <button class="pill" data-filter="sectors">板块/债 <kbd>F7</kbd></button>
+              <button class="pill" data-filter="apac">亚太/IPO <kbd>F8</kbd></button>
+              <button class="pill" data-filter="fx">外汇</button>
+            </div>
+            <div class="toolbar-right">
+              <input id="marketSearch" class="mini-input" placeholder="过滤主力矩阵（⌘K 搜全部 818 合约）…" autocomplete="off" />
+              <select id="marketSort" class="mini-select">
+                <option value="default">默认排序</option>
+                <option value="changeDesc">涨幅最高</option>
+                <option value="changeAsc">跌幅最大</option>
+                <option value="volumeDesc">成交额最大</option>
+                <option value="fundingDesc">资金费率最高</option>
+                <option value="fundingAsc">负费率最低</option>
+              </select>
+              <span id="marketCountLabel" class="muted mono">--</span>
+            </div>
+          </div>
+        </div>
+        <div class="pane flex-fill">
+          <div id="marketMatrix" class="table-scroll full-h"></div>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════════════════════════════════════════
+           3. 快讯电报工作区（彭博双栏：左 65% 极密电报流 | 右 35% 深度阅读器）
+           ════════════════════════════════════════════════════════════════ -->
+      <section class="ws-panel std-panel" data-panel="news" id="panel-news" hidden>
+        <div class="pane">
+          <div class="toolbar-row">
+            <div class="tab-pills" id="newsGroupTabs">
+              <button class="pill active" data-news-group="all">全部</button>
+              <button class="pill" data-news-group="geo">地缘</button>
+              <button class="pill" data-news-group="fx">宏观/汇率</button>
+              <button class="pill" data-news-group="metals">贵金属</button>
+              <button class="pill" data-news-group="energy">能源</button>
+              <button class="pill" data-news-group="crypto">加密</button>
+              <button class="pill" data-news-group="stocks">美股</button>
+              <button class="pill" data-news-group="apac">亚太</button>
+            </div>
+            <div class="toolbar-right">
+              <input id="newsSearch" class="mini-input" placeholder="关键词过滤新闻…" autocomplete="off" />
+              <span id="newsCountLabel" class="muted mono">--</span>
+              <button id="newsRefreshBtn" class="btn-chip">刷新资讯</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="breakingRail" class="breaking-rail"></div>
+
+        <div class="news-split">
+          <div class="pane news-split-left">
+            <div id="newsFeedList" class="pane-scroll news-wire"></div>
+          </div>
+          <aside class="pane news-split-right" id="newsInspector">
+            <div class="pane-head"><div class="pane-title"><span>STORY INSPECTOR 快讯详情</span></div></div>
+            <div class="inspector-body public-inspector">
+              <div id="newsInspectorBody" class="inspector-current">选择一条快讯查看来源、原文链接和关联行情。</div>
+              <section id="newsInspectorMore" class="inspector-more" aria-labelledby="newsInspectorMoreTitle" hidden>
+                <h3 id="newsInspectorMoreTitle">近期快讯</h3>
+                <div id="newsInspectorLatest" class="inspector-latest"></div>
+                <details id="newsInspectorArchive" class="inspector-archive" hidden>
+                  <summary><span>更早快讯</span><span id="newsInspectorArchiveCount" class="muted mono"></span></summary>
+                  <div id="newsInspectorEarlier" class="inspector-earlier"></div>
+                </details>
+              </section>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════════════════════════════════════════
+           4. 周期扫描 & 价值发现
+           ════════════════════════════════════════════════════════════════ -->
+      <section class="ws-panel std-panel" data-panel="scan" id="panel-scan" hidden>
+        <div class="pane">
+          <div class="pane-head">
+            <div class="pane-title"><span>全市场周期扫描 CYCLE SCANNER</span></div>
+            <span id="scanStatus" class="muted mono">就绪</span>
+          </div>
+          <form id="scanForm" class="scan-form">
+            <label><span>宏观情景</span>
+              <select id="scanScenario">
+                <option value="baseline">基准：高利率尾声</option>
+                <option value="easing_cycle">降息扩张</option>
+                <option value="stagflation_shock">滞胀冲击</option>
+                <option value="deleveraging_recession">衰退去杠杆</option>
+                <option value="multipolar_capex">多极化/AI资本开支</option>
+              </select>
+            </label>
+            <label><span>区间</span>
+              <select id="scanRange"><option value="1y">1年</option><option value="2y">2年</option><option value="5y">5年</option></select>
+            </label>
+            <label><span>周期</span>
+              <select id="scanInterval"><option value="1d">日线</option><option value="1w">周线</option></select>
+            </label>
+            <label><span>排序</span>
+              <select id="scanSort">
+                <option value="score">综合战略分</option><option value="macro">宏观顺风</option>
+                <option value="valuation">价值位置</option><option value="cycle">周期动量</option>
+                <option value="drawdown">回撤深度</option><option value="volatility">波动率</option>
+              </select>
+            </label>
+            <label><span>最低分</span><input id="scanMinScore" type="number" min="0" max="100" value="0" style="width:68px" /></label>
+            <label class="grow"><span>自定义合约（逗号分隔）</span><input id="scanSymbols" placeholder="BTC, XAU, NVDA, OPENAI" /></label>
+            <button type="submit" class="btn-go">运行扫描</button>
+          </form>
+          <div id="scanScenarioBanner" class="scenario-banner"></div>
+          <div id="cycleResults" class="table-scroll"></div>
+        </div>
+        <div class="pane">
+          <div class="pane-head"><div class="pane-title"><span>价值发现 VALUE DISCOVERY (1Y)</span></div><span class="muted">1年日线低分位与显著回撤</span></div>
+          <div id="valueResults" class="value-grid"></div>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════════════════════════════════════════
+           5. 交易信号（基线引擎框架，后续打磨）
+           ════════════════════════════════════════════════════════════════ -->
+      <section class="ws-panel std-panel" data-panel="signal" id="panel-signal" hidden>
+        <div class="pane">
+          <div class="toolbar-row">
+            <div class="tab-pills" id="signalDirTabs">
+              <button class="pill active" data-dir="all">全部方向</button>
+              <button class="pill" data-dir="long">做多 LONG</button>
+              <button class="pill" data-dir="short">做空 SHORT</button>
+              <button class="pill" data-dir="neutral">观望 NEUTRAL</button>
+            </div>
+            <div class="toolbar-right">
+              <span class="muted">基线多因子引擎</span>
+              <button id="signalRefreshBtn" class="btn-chip">刷新信号</button>
+            </div>
+          </div>
+        </div>
+        <div class="signal-layout">
+          <div class="signal-columns">
+            <div class="pane"><div class="pane-head"><div class="pane-title"><span>CRYPTO</span></div><span id="sigCryptoCount" class="muted">--</span></div><div id="sigCryptoList" class="signal-list"></div></div>
+            <div class="pane"><div class="pane-head"><div class="pane-title"><span>EQUITIES / IPO</span></div><span id="sigStocksCount" class="muted">--</span></div><div id="sigStocksList" class="signal-list"></div></div>
+            <div class="pane"><div class="pane-head"><div class="pane-title"><span>METALS / ENERGY</span></div><span id="sigMetalsCount" class="muted">--</span></div><div id="sigMetalsList" class="signal-list"></div></div>
+          </div>
+          <aside class="pane signal-detail-box">
+            <div class="pane-head"><div class="pane-title"><span>SIGNAL INSPECTOR</span></div></div>
+            <div id="signalDetailBody" class="empty-msg">点击左侧信号查看详情</div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════════════════════════════════════════
+           6. 风险 / 预警 / 跨资产比值
+           ════════════════════════════════════════════════════════════════ -->
+      <section class="ws-panel std-panel" data-panel="risk" id="panel-risk" hidden>
+        <div class="split-2">
+          <div class="pane">
+            <div class="pane-head"><div class="pane-title"><span>价格预警 &amp; 1年回测 ALERT ENGINE</span></div><span id="alertCountLabel" class="muted">--</span></div>
+            <div class="alert-form">
+              <input id="alertInput" placeholder="BTC > 70000 / 黄金 < 3500 / NVDA +5% (24h涨跌幅) / ETH 突破 3000" autocomplete="off" />
+              <button id="alertBacktestBtn" class="btn-chip">回测</button>
+              <button id="alertAddBtn" class="btn-go">添加</button>
+            </div>
+            <div id="alertBacktestResult" class="backtest-banner" hidden></div>
+            <div id="alertList" class="alert-list"></div>
+          </div>
+          <div class="pane">
+            <div class="pane-head"><div class="pane-title"><span>跨资产比值 PAIRS &amp; RATIOS</span></div><span class="muted">120D Z-Score</span></div>
+            <div id="pairsList" class="pairs-list"></div>
+          </div>
+        </div>
+        <div class="split-2">
+          <div class="pane">
+            <div class="pane-head"><div class="pane-title"><span>市场脉搏 PULSE</span></div><span class="muted">全主力涨跌分布</span></div>
+            <canvas id="pulseCanvas" width="620" height="140" class="pulse-canvas"></canvas>
+            <div id="riskSectorHeatmap" class="sector-heatmap"></div>
+          </div>
+          <div class="pane">
+            <div class="pane-head">
+              <div class="pane-title"><span>我的关注打卡 PINS</span></div>
+              <button id="riskManagePinsBtn" type="button" class="btn-micro">+ 管理/添加自选</button>
+            </div>
+            <div id="pinsList" class="watch-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ════════════════════════════════════════════════════════════════
+           7. 组合管理 & 宏观仪表板
+           ════════════════════════════════════════════════════════════════ -->
+      <section class="ws-panel std-panel" data-panel="portfolio" id="panel-portfolio" hidden>
+        <div class="split-2">
+          <div class="pane">
+            <div class="pane-head"><div class="pane-title"><span>组合管理 PORTFOLIO</span></div><span class="muted">本地私有存储</span></div>
+            <div class="pf-toolbar">
+              <select id="pfSelect" class="mini-select"></select>
+              <button id="pfNewBtn" class="btn-chip">+ 新建</button>
+              <button id="pfExportJsonBtn" class="btn-chip">导出JSON</button>
+              <button id="pfExportCsvBtn" class="btn-chip">导出CSV</button>
+              <button id="pfImportBtn" class="btn-chip">导入</button>
+              <input id="pfImportFile" type="file" accept=".json,.csv,text/csv,application/json" hidden />
+              <button id="pfDelBtn" class="btn-chip danger">删除</button>
+            </div>
+            <div id="pfSummary" class="pf-summary-grid"></div>
+            <form id="pfTxForm" class="pf-tx-form">
+              <input id="pfSymbol" placeholder="标的 (BTC/NVDA/XAU)" required autocomplete="off" />
+              <select id="pfType"><option value="buy">买入 BUY</option><option value="sell">卖出 SELL</option></select>
+              <input id="pfQty" type="number" step="any" placeholder="数量" required />
+              <input id="pfPrice" type="number" step="any" placeholder="单价 USD" required />
+              <input id="pfDate" type="date" title="交易日期" />
+              <input id="pfNotes" placeholder="备注（可选）" autocomplete="off" />
+              <button type="submit" class="btn-go">记账</button>
+            </form>
+            <div class="sub-head"><h3>持仓 POSITIONS</h3></div>
+            <div id="pfPositions" class="table-scroll"></div>
+            <div class="sub-head"><h3>流水 TRANSACTIONS</h3></div>
+            <div id="pfTransactions" class="tx-list"></div>
+          </div>
+          <div class="stack-1px">
+            <div class="pane">
+              <div class="pane-head"><div class="pane-title"><span>宏观仪表板 MACRO DASHBOARD</span></div><span class="muted">TradFi Perp + FX</span></div>
+              <div id="macroGrid" class="macro-grid"></div>
+            </div>
+            <div class="pane">
+              <div class="pane-head"><div class="pane-title"><span>板块轮动 SECTOR ROTATION</span></div><span class="muted">24H 均涨跌</span></div>
+              <div id="sectorRotation" class="sector-bars"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ═══════ 标的深度研判抽屉（完整季节性/背离/1Y统计/量化研判/关联资产） ═══════ -->
+    <div id="detailBackdrop" class="drawer-backdrop" hidden></div>
+    <aside id="detailDrawer" class="detail-drawer" role="dialog" aria-label="标的深度研判" hidden>
+      <div class="detail-header">
+        <div>
+          <div class="detail-sym-row"><span id="detailSymbol" class="detail-sym">--</span><span id="detailSourceBadge" class="tag">--</span></div>
+          <h2 id="detailName" class="detail-name">--</h2>
+        </div>
+        <div class="detail-actions">
+          <button id="detailToDeskBtn" class="btn-chip">切到主屏盘口</button>
+          <button id="detailPinBtn" class="btn-chip">☆ 关注</button>
+          <button id="detailCloseBtn" class="btn-icon">✕</button>
+        </div>
+      </div>
+      <div class="detail-price-bar">
+        <strong id="detailPrice" class="detail-price">--</strong>
+        <span id="detailChange" class="detail-chg">--</span>
+        <span id="detailFunding" class="detail-meta-pill"></span>
+        <span id="detailBasis" class="detail-meta-pill"></span>
+        <span id="detailOI" class="detail-meta-pill"></span>
+      </div>
+      <div class="detail-scroll">
+        <section class="detail-block">
+          <div class="block-head">
+            <h3>量化深度研判 QUANT RESEARCH</h3>
+            <button id="runResearchBtn" class="btn-go">重新生成</button>
+          </div>
+          <div id="researchBody" class="research-box">加载研判中…</div>
+        </section>
+        <section class="detail-block">
+          <div class="block-head"><h3>长期价值与技术统计 (1Y)</h3></div>
+          <div id="detailStatsGrid" class="stats-grid"></div>
+          <div id="divergenceBox" class="divergence-box"></div>
+        </section>
+        <section class="detail-block">
+          <div class="block-head"><h3>月度季节性 SEASONALITY</h3></div>
+          <div id="seasonalityBox" class="seasonality-box"></div>
+        </section>
+        <section class="detail-block">
+          <div class="block-head"><h3>关联资产 LINKED ASSETS</h3></div>
+          <div id="detailLinked" class="linked-grid"></div>
+        </section>
+        <section class="detail-block">
+          <div class="block-head"><h3>相关资讯 RELATED WIRE</h3></div>
+          <div id="detailNews" class="news-compact"></div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- ═══════ ⌘K 全市场 818 永续搜索面板 ═══════ -->
+    <div id="paletteBackdrop" class="modal-backdrop" hidden></div>
+    <div id="cmdPalette" class="cmd-palette" role="dialog" aria-modal="true" hidden>
+      <div class="palette-input-row">
+        <span class="cmd-prompt">⌘K</span>
+        <input id="paletteInput" placeholder="搜全部 818 币安永续合约（如 OPENAI, TENCENT, XAU, BTC, NVDA）…" autocomplete="off" />
+      </div>
+      <div id="paletteResults" class="palette-results"></div>
+      <div class="palette-foot"><kbd>↑↓</kbd> 选择 · <kbd>Enter</kbd> 加载主盘面 · 点击 <strong class="tone-amber">★</strong> 一键加减自选 · <kbd>Esc</kbd> 关闭</div>
+    </div>
+
+    <!-- ═══════ 数据源健康抽屉 ═══════ -->
+    <aside id="sourcesDrawer" class="side-drawer" hidden>
+      <div class="detail-header">
+        <strong>数据源健康监控 FEED HEALTH</strong>
+        <button id="sourcesCloseBtn" class="btn-icon">✕</button>
+      </div>
+      <div id="sourceList" class="rq-list"></div>
+    </aside>
+
+    <!-- ═══════ 阅读队列抽屉 ═══════ -->
+    <aside id="rqDrawer" class="side-drawer" hidden>
+      <div class="detail-header">
+        <strong>阅读队列 READING QUEUE</strong>
+        <button id="rqCloseBtn" class="btn-icon">✕</button>
+      </div>
+      <div id="rqList" class="rq-list"></div>
+    </aside>
+
+    <!-- ═══════ 快捷键帮助 ═══════ -->
+    <aside id="shortcutModal" class="shortcut-modal" hidden>
+      <div class="detail-header">
+        <strong>快捷键 SHORTCUTS</strong>
+        <button id="shortcutCloseBtn" class="btn-icon">✕</button>
+      </div>
+      <div class="shortcut-grid">
+        <div><kbd>⌘K</kbd><span>搜索 818 币安永续并切入主盘面</span></div>
+        <div><kbd>/</kbd><span>聚焦 YX&gt; 命令行</span></div>
+        <div><kbd>1 – 7</kbd><span>切换 7 大工作区</span></div>
+        <div><kbd>F1 – F8</kbd><span>行情矩阵分类快切</span></div>
+        <div><kbd>R</kbd><span>强制刷新全市场数据</span></div>
+        <div><kbd>T</kbd><span>轮换黑红、经典深色和浅色主题</span></div>
+        <div><kbd>Esc</kbd><span>关闭当前浮层</span></div>
+      </div>
+    </aside>
+
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+    <script type="module" src="/js/app.js"></script>
+  </body>
+</html>
