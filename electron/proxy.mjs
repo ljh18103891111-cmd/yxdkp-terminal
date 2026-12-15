@@ -5,8 +5,10 @@ import { HttpsProxyAgent } from "https-proxy-agent";
 import { SocksProxyAgent } from "socks-proxy-agent";
 
 const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks4:", "socks4a:", "socks5:", "socks5h:"]);
+const THEMES = new Set(["black-red", "black-yellow", "dark", "light"]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
+  theme: "black-red",
   proxyMode: "system", // "system" | "manual" | "direct"
   proxyUrl: "",
   windowBounds: {
@@ -248,6 +250,7 @@ export class DesktopProxyManager {
         }
         const wb = parsed?.windowBounds && typeof parsed.windowBounds === "object" ? parsed.windowBounds : {};
         return {
+          theme: THEMES.has(parsed?.theme) ? parsed.theme : DEFAULT_SETTINGS.theme,
           proxyMode: mode,
           proxyUrl,
           windowBounds: {
@@ -271,12 +274,23 @@ export class DesktopProxyManager {
 
   getSettings() {
     return {
+      theme: this.settings.theme,
       proxyMode: this.settings.proxyMode,
       proxyUrl: this.settings.proxyUrl,
       effectiveSource: this.effectiveSource,
       effectiveProxy: this.effectiveProxyLabel,
       envProxy: getEnvProxyUrl()
     };
+  }
+
+  getTheme() {
+    return this.settings.theme;
+  }
+
+  saveTheme(theme) {
+    if (!THEMES.has(theme) || this.settings.theme === theme) return;
+    this.settings.theme = theme;
+    this._saveSettings();
   }
 
   getWindowBounds() {

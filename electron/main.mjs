@@ -296,6 +296,13 @@ function createMainWindow() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.handle("yxdkp:get-theme", () => proxyManager.getTheme());
+  ipcMain.handle("yxdkp:set-theme", (event, theme) => {
+    if (event.sender !== mainWindow?.webContents) return;
+    proxyManager.saveTheme(theme);
+    settingsWindow?.webContents.send("yxdkp:theme-changed", proxyManager.getTheme());
+  });
+
   ipcMain.handle("yxdkp:open-settings", () => {
     openSettingsWindow();
     return { ok: true };

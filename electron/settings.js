@@ -57,6 +57,7 @@ function renderProbeResults(res) {
 async function init() {
   try {
     const state = await window.yxdkpSettings.getState();
+    document.documentElement.dataset.theme = state.theme;
     versionBadgeEl.textContent = `v${state.version || "1.0.0"} · ${state.platform}/${state.arch}`;
     dataDirTextEl.textContent = state.dataDir || "";
     proxyUrlInput.value = state.proxyUrl || "";
