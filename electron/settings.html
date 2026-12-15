@@ -198,6 +198,25 @@
         border-color: #f0354b;
       }
       .btn-sm { padding: 4px 10px; font-size: 11.5px; flex-shrink: 0; }
+      :root[data-theme="black-yellow"] {
+        color-scheme: dark;
+        --bg: #080808;
+        --panel: #101010;
+        --panel-2: #181818;
+        --border: #292927;
+        --border-hi: #41413b;
+        --text: #f4f4ef;
+        --muted: #96968e;
+        --accent: #ffda24;
+        --accent-soft: rgba(255, 218, 36, 0.11);
+        accent-color: var(--accent);
+      }
+      [data-theme="black-yellow"] .btn-primary { color: #141200; }
+      [data-theme="black-yellow"] .btn-primary:hover:not(:disabled) {
+        background: #ffe450;
+        border-color: #ffe450;
+      }
+      [data-theme="black-yellow"] :is(.msg.err, .probe-err) { color: #e06464; }
     </style>
   </head>
   <body>
