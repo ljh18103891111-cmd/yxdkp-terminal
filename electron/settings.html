@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="black-yellow">
   <head>
     <meta charset="UTF-8" />
     <meta
@@ -9,195 +9,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>客户端设置 — Yxdkp Terminal</title>
     <style>
-      :root {
-        --bg: #0b0b0e;
-        --panel: #131318;
-        --panel-2: #191921;
-        --border: #272733;
-        --border-hi: #3a3a4b;
-        --text: #ececf1;
-        --muted: #9395a5;
-        --accent: #e5293e;
-        --accent-soft: rgba(229, 41, 62, 0.14);
-        --up: #1cc88a;
-        --warn: #f5a524;
-        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      }
-      * { box-sizing: border-box; }
-      html, body {
-        margin: 0;
-        padding: 0;
-        background: var(--bg);
-        color: var(--text);
-        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
-        font-size: 13px;
-        line-height: 1.5;
-        user-select: none;
-      }
-      .wrap {
-        padding: 18px 20px 16px;
-        display: flex;
-        flex-direction: column;
-        gap: 14px;
-      }
-      .head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        border-bottom: 1px solid var(--border);
-        padding-bottom: 12px;
-      }
-      .head h1 {
-        margin: 0;
-        font-size: 15px;
-        font-weight: 600;
-        letter-spacing: 0.02em;
-      }
-      .ver {
-        font-family: var(--mono);
-        font-size: 11px;
-        color: var(--muted);
-        padding: 2px 7px;
-        border: 1px solid var(--border);
-        border-radius: 4px;
-        background: var(--panel);
-      }
-      .card {
-        background: var(--panel);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 13px 14px;
-        display: flex;
-        flex-direction: column;
-        gap: 10px;
-      }
-      .card-title {
-        font-size: 12px;
-        font-weight: 600;
-        color: var(--text);
-        letter-spacing: 0.04em;
-        text-transform: uppercase;
-      }
-      .radio-group {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 8px;
-      }
-      .radio-opt {
-        position: relative;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-        padding: 9px 10px;
-        border-radius: 6px;
-        border: 1px solid var(--border);
-        background: var(--panel-2);
-        cursor: pointer;
-        transition: border-color 0.15s, background 0.15s;
-      }
-      .radio-opt:hover { border-color: var(--border-hi); }
-      .radio-opt input { position: absolute; opacity: 0; pointer-events: none; }
-      .radio-opt.active {
-        border-color: var(--accent);
-        background: var(--accent-soft);
-      }
-      .radio-opt strong { font-size: 12.5px; font-weight: 600; }
-      .radio-opt span { font-size: 11px; color: var(--muted); }
-      .field {
-        display: flex;
-        flex-direction: column;
-        gap: 5px;
-      }
-      .field label {
-        font-size: 11.5px;
-        color: var(--muted);
-      }
-      .field input[type="text"] {
-        width: 100%;
-        padding: 8px 10px;
-        border-radius: 6px;
-        border: 1px solid var(--border-hi);
-        background: var(--bg);
-        color: var(--text);
-        font-family: var(--mono);
-        font-size: 12px;
-        outline: none;
-        user-select: text;
-      }
-      .field input[type="text"]:focus { border-color: var(--accent); }
-      .field input[type="text"]:disabled { opacity: 0.45; cursor: not-allowed; }
-      .hint {
-        font-size: 11px;
-        color: var(--muted);
-      }
-      .status-line {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        font-size: 11.5px;
-        color: var(--muted);
-        background: var(--bg);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 7px 10px;
-      }
-      .mono { font-family: var(--mono); color: var(--text); user-select: text; word-break: break-all; }
-      .test-results {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-        margin-top: 2px;
-      }
-      .probe-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        font-size: 11.5px;
-        padding: 6px 9px;
-        border-radius: 5px;
-        background: var(--bg);
-        border: 1px solid var(--border);
-      }
-      .probe-ok { color: var(--up); font-family: var(--mono); }
-      .probe-err { color: var(--accent); font-family: var(--mono); }
-      .msg {
-        font-size: 12px;
-        min-height: 18px;
-      }
-      .msg.ok { color: var(--up); }
-      .msg.err { color: var(--accent); }
-      .footer {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        padding-top: 4px;
-      }
-      .btn-row { display: flex; gap: 8px; }
-      button {
-        padding: 7px 14px;
-        border-radius: 6px;
-        border: 1px solid var(--border-hi);
-        background: var(--panel-2);
-        color: var(--text);
-        font-size: 12.5px;
-        font-weight: 500;
-        cursor: pointer;
-        transition: background 0.15s, border-color 0.15s;
-      }
-      button:hover:not(:disabled) { border-color: var(--text); }
-      button:disabled { opacity: 0.5; cursor: not-allowed; }
-      .btn-primary {
-        background: var(--accent);
-        border-color: var(--accent);
-        color: #fff;
-      }
-      .btn-primary:hover:not(:disabled) {
-        background: #f0354b;
-        border-color: #f0354b;
-      }
-      .btn-sm { padding: 4px 10px; font-size: 11.5px; flex-shrink: 0; }
+      /* ── Four-Theme Token System (aligned with main terminal B5) ── */
+      :root,
       :root[data-theme="black-yellow"] {
         color-scheme: dark;
         --bg: #080808;
@@ -208,15 +21,289 @@
         --text: #f4f4ef;
         --muted: #96968e;
         --accent: #ffda24;
-        --accent-soft: rgba(255, 218, 36, 0.11);
+        --accent-hover: #ffe25a;
+        --accent-ink: #171300;
+        --accent-soft: rgba(255, 218, 36, 0.13);
+        --up: #35c08f;
+        --err: #e06464;
+        --focus-ring: rgba(255, 218, 36, 0.35);
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         accent-color: var(--accent);
       }
-      [data-theme="black-yellow"] .btn-primary { color: #141200; }
-      [data-theme="black-yellow"] .btn-primary:hover:not(:disabled) {
-        background: #ffe450;
-        border-color: #ffe450;
+
+      :root[data-theme="black-red"] {
+        color-scheme: dark;
+        --bg: #080808;
+        --panel: #101010;
+        --panel-2: #181818;
+        --border: #292927;
+        --border-hi: #41413b;
+        --text: #f4f4ef;
+        --muted: #96968e;
+        --accent: #ff5369;
+        --accent-hover: #ff7183;
+        --accent-ink: #24070b;
+        --accent-soft: rgba(255, 83, 105, 0.14);
+        --up: #23c99a;
+        --err: #ff6b7c;
+        --focus-ring: rgba(255, 83, 105, 0.35);
       }
-      [data-theme="black-yellow"] :is(.msg.err, .probe-err) { color: #e06464; }
+
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --bg: #101010;
+        --panel: #181818;
+        --panel-2: #202020;
+        --border: #31312f;
+        --border-hi: #464642;
+        --text: #eeeeeb;
+        --muted: #a5a5a0;
+        --accent: #e0a83f;
+        --accent-hover: #ecb854;
+        --accent-ink: #1b1304;
+        --accent-soft: rgba(224, 168, 63, 0.13);
+        --up: #2fc292;
+        --err: #e46372;
+        --focus-ring: rgba(224, 168, 63, 0.35);
+      }
+
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --bg: #f1f3f6;
+        --panel: #ffffff;
+        --panel-2: #f6f8fa;
+        --border: #dce1e8;
+        --border-hi: #bcc5d2;
+        --text: #161b22;
+        --muted: #586475;
+        --accent: #b87e0e;
+        --accent-hover: #9f6b08;
+        --accent-ink: #ffffff;
+        --accent-soft: rgba(184, 126, 14, 0.11);
+        --up: #0b8f63;
+        --err: #c93b4b;
+        --focus-ring: rgba(184, 126, 14, 0.3);
+      }
+
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+        font-size: 12.5px;
+        line-height: 1.45;
+        user-select: none;
+        overflow: hidden;
+      }
+
+      /* Sticky header + scrollable cards + pinned footer so 480x460 & 540x540 never clip buttons */
+      .wrap {
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+        padding: 12px 16px 12px;
+        gap: 10px;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 9px;
+        flex-shrink: 0;
+      }
+      .head h1 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+      }
+      .ver {
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--muted);
+        padding: 2px 7px;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        background: var(--panel);
+        white-space: nowrap;
+      }
+      .content-scroll {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding-right: 2px;
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .card-title {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--text);
+        letter-spacing: 0.03em;
+      }
+      .radio-group {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+      }
+      .radio-opt {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding: 7px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--panel-2);
+        cursor: pointer;
+        transition: border-color 0.14s, background 0.14s;
+      }
+      .radio-opt:hover { border-color: var(--border-hi); }
+      .radio-opt:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+      .radio-opt input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+      .radio-opt.active {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .radio-opt strong { font-size: 12px; font-weight: 600; color: var(--text); }
+      .radio-opt span { font-size: 10.5px; color: var(--muted); line-height: 1.3; }
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .field label {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .field input[type="text"] {
+        width: 100%;
+        padding: 6px 9px;
+        border-radius: 6px;
+        border: 1px solid var(--border-hi);
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--mono);
+        font-size: 11.5px;
+        outline: none;
+        user-select: text;
+        transition: border-color 0.14s, box-shadow 0.14s;
+      }
+      .field input[type="text"]:focus {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 2px var(--focus-ring);
+      }
+      .field input[type="text"]:disabled { opacity: 0.45; cursor: not-allowed; }
+      .hint {
+        font-size: 10.5px;
+        color: var(--muted);
+        line-height: 1.4;
+      }
+      .status-line {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11px;
+        color: var(--muted);
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 9px;
+      }
+      .mono {
+        font-family: var(--mono);
+        color: var(--text);
+        user-select: text;
+        word-break: break-all;
+      }
+      .test-results {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .probe-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        padding: 5px 8px;
+        border-radius: 5px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+      }
+      .probe-ok { color: var(--up); font-family: var(--mono); }
+      .probe-err { color: var(--err); font-family: var(--mono); }
+
+      .footer-wrap {
+        flex-shrink: 0;
+        border-top: 1px solid var(--border);
+        padding-top: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .msg {
+        font-size: 11.5px;
+        min-height: 16px;
+        color: var(--muted);
+      }
+      .msg.ok { color: var(--up); }
+      .msg.err { color: var(--err); }
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .btn-row { display: flex; gap: 8px; }
+      button {
+        padding: 6px 13px;
+        border-radius: 6px;
+        border: 1px solid var(--border-hi);
+        background: var(--panel-2);
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.14s, border-color 0.14s, color 0.14s;
+      }
+      button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-ink);
+        font-weight: 600;
+      }
+      .btn-primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+        color: var(--accent-ink);
+      }
+      .btn-sm { padding: 4px 9px; font-size: 11px; flex-shrink: 0; }
+
+      @media (max-width: 500px) {
+        .wrap { padding: 10px 12px; gap: 8px; }
+        .radio-opt { padding: 6px 7px; }
+        .radio-opt span { font-size: 10px; }
+      }
     </style>
   </head>
   <body>
@@ -226,62 +313,65 @@
         <span id="versionBadge" class="ver">v--</span>
       </div>
 
-      <section class="card">
-        <div class="card-title">网络代理（纯本地直连数据源）</div>
-        <div class="radio-group" id="modeGroup">
-          <label class="radio-opt" data-mode="system">
-            <input type="radio" name="proxyMode" value="system" />
-            <strong>跟随系统</strong>
-            <span>自动读取系统代理 / 环境变量</span>
-          </label>
-          <label class="radio-opt" data-mode="manual">
-            <input type="radio" name="proxyMode" value="manual" />
-            <strong>手动代理</strong>
-            <span>指定 HTTP 或 SOCKS5 地址</span>
-          </label>
-          <label class="radio-opt" data-mode="direct">
-            <input type="radio" name="proxyMode" value="direct" />
-            <strong>强制直连</strong>
-            <span>忽略系统与环境变量代理</span>
-          </label>
-        </div>
+      <div class="content-scroll">
+        <section class="card">
+          <div class="card-title">网络代理（纯本地直连数据源）</div>
+          <div class="radio-group" id="modeGroup" role="radiogroup" aria-label="代理模式">
+            <label class="radio-opt" data-mode="system">
+              <input type="radio" name="proxyMode" value="system" />
+              <strong>跟随系统</strong>
+              <span>自动读取系统代理</span>
+            </label>
+            <label class="radio-opt" data-mode="manual">
+              <input type="radio" name="proxyMode" value="manual" />
+              <strong>手动代理</strong>
+              <span>HTTP / SOCKS5 地址</span>
+            </label>
+            <label class="radio-opt" data-mode="direct">
+              <input type="radio" name="proxyMode" value="direct" />
+              <strong>强制直连</strong>
+              <span>忽略系统代理</span>
+            </label>
+          </div>
 
-        <div class="field">
-          <label for="proxyUrl">代理服务器地址（手动模式）</label>
-          <input
-            id="proxyUrl"
-            type="text"
-            placeholder="例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897"
-            autocomplete="off"
-            spellcheck="false"
-          />
-          <div class="hint">支持 http://、https://、socks5://。保存后立即重连行情与快讯，无需重启客户端。</div>
-        </div>
+          <div class="field">
+            <label for="proxyUrl">代理服务器地址（手动模式）</label>
+            <input
+              id="proxyUrl"
+              type="text"
+              placeholder="例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <div class="hint">支持 http://、https://、socks5://。保存后立即重连行情与快讯，无需重启客户端。</div>
+          </div>
 
-        <div class="status-line">
-          <span>当前生效路由</span>
-          <span id="effectiveProxy" class="mono">--</span>
-        </div>
+          <div class="status-line">
+            <span>当前生效路由</span>
+            <span id="effectiveProxy" class="mono">--</span>
+          </div>
 
-        <div id="testResults" class="test-results" hidden></div>
-      </section>
+          <div id="testResults" class="test-results" hidden></div>
+        </section>
 
-      <section class="card">
-        <div class="card-title">本地存储（100% 仅保存在本机）</div>
-        <div class="status-line">
-          <span id="dataDirText" class="mono">--</span>
-          <button id="openDataDirBtn" type="button" class="btn-sm">打开目录</button>
-        </div>
-        <div class="hint">自选、组合、价格预警、阅读队列与快讯缓存均存在上述本地目录，不连接任何中转或账号服务器，升级覆盖安装不会清除数据。</div>
-      </section>
+        <section class="card">
+          <div class="card-title">本地存储（仅保存在本机目录）</div>
+          <div class="status-line">
+            <span id="dataDirText" class="mono">--</span>
+            <button id="openDataDirBtn" type="button" class="btn-sm">打开目录</button>
+          </div>
+          <div class="hint">自选、组合、预警、画线、布局偏好与快讯缓存均保存在本机，不上传任何账号服务器。</div>
+        </section>
+      </div>
 
-      <div id="statusMsg" class="msg" role="status"></div>
-
-      <div class="footer">
-        <button id="testBtn" type="button">测试连通性</button>
-        <div class="btn-row">
-          <button id="cancelBtn" type="button">关闭</button>
-          <button id="saveBtn" type="button" class="btn-primary">保存并生效</button>
+      <div class="footer-wrap">
+        <div id="statusMsg" class="msg" role="status" aria-live="polite"></div>
+        <div class="footer">
+          <button id="testBtn" type="button">测试连通性</button>
+          <div class="btn-row">
+            <button id="cancelBtn" type="button">关闭</button>
+            <button id="saveBtn" type="button" class="btn-primary">保存并生效</button>
+          </div>
         </div>
       </div>
     </div>

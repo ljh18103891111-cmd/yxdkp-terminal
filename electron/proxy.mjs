@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import crypto from "node:crypto";
 import WsWebSocket from "ws";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { SocksProxyAgent } from "socks-proxy-agent";
@@ -269,7 +270,9 @@ export class DesktopProxyManager {
   _saveSettings() {
     const dir = dirname(this.settingsPath);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    writeFileSync(this.settingsPath, JSON.stringify(this.settings, null, 2), "utf8");
+    const tmp = `${this.settingsPath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+    writeFileSync(tmp, JSON.stringify(this.settings, null, 2), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmp, this.settingsPath);
   }
 
   getSettings() {

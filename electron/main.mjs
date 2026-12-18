@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 
 import { APP_VERSION, createServer } from "../server.mjs";
 import { setDefaultFetchImpl } from "../src/utils/http.mjs";
+import { getRecentFaultLogs } from "../src/utils/logger.mjs";
 import { DesktopProxyManager } from "./proxy.mjs";
+import { WorkspaceStore } from "./workspace-store.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(__dirname, "..");
@@ -21,6 +23,7 @@ let settingsWindow = null;
 let serverInstance = null;
 let serverOrigin = "";
 let proxyManager = null;
+let workspaceStore = null;
 let dataDir = "";
 let isQuitting = false;
 let shutdownPromise = null;
@@ -53,6 +56,18 @@ function isLocalServerUrl(raw) {
   }
 }
 
+function isTrustedMainSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (event.sender !== mainWindow.webContents) return false;
+  const senderUrl = event.senderFrame?.url || event.sender?.getURL?.() || "";
+  return isLocalServerUrl(senderUrl);
+}
+
+function isTrustedSettingsSender(event) {
+  if (!settingsWindow || settingsWindow.isDestroyed()) return false;
+  return event.sender === settingsWindow.webContents;
+}
+
 function openExternalSafe(url) {
   if (!isSafeExternalUrl(url)) return false;
   shell.openExternal(url).catch(() => {});
@@ -77,7 +92,7 @@ function openSettingsWindow() {
     parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
     modal: process.platform === "darwin" ? false : Boolean(mainWindow && !mainWindow.isDestroyed()),
     title: "客户端设置 — Yxdkp Terminal",
-    backgroundColor: "#0b0b0e",
+    backgroundColor: "#101010",
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -226,7 +241,12 @@ function createMainWindow() {
     fullscreenable: true,
     enableLargerThanScreen: true,
     title: APP_NAME,
-    backgroundColor: "#0a0a0c",
+    // Keep native macOS window buttons over the draggable 40px app header.
+    ...(process.platform === "darwin" ? {
+      titleBarStyle: "hidden",
+      trafficLightPosition: { x: 14, y: 13 }
+    } : {}),
+    backgroundColor: "#080808",
     ...(iconPath ? { icon: iconPath } : {}),
     show: false,
     webPreferences: {
@@ -258,7 +278,13 @@ function createMainWindow() {
   mainWindow.on("maximize", persistBounds);
   mainWindow.on("unmaximize", persistBounds);
 
-  // Sync live ticker quote updates from document.title to the native title bar
+  // Background throttling: reduce chart-only polling while keeping alerts & 4H signal scheduler active (A6.4)
+  mainWindow.on("minimize", () => serverInstance?.setBackgroundMode(true));
+  mainWindow.on("hide", () => serverInstance?.setBackgroundMode(true));
+  mainWindow.on("restore", () => serverInstance?.setBackgroundMode(false));
+  mainWindow.on("show", () => serverInstance?.setBackgroundMode(false));
+  mainWindow.on("focus", () => serverInstance?.setBackgroundMode(false));
+
   mainWindow.on("page-title-updated", (event, title) => {
     event.preventDefault();
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -266,7 +292,6 @@ function createMainWindow() {
     }
   });
 
-  // External links (e.g. news original URLs) must open in system browser, never navigate inside terminal
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isLocalServerUrl(url)) {
       return { action: "allow" };
@@ -290,52 +315,112 @@ function createMainWindow() {
   mainWindow.on("closed", () => {
     clearTimeout(boundsTimer);
     mainWindow = null;
+    if (process.platform === "darwin" && !isQuitting) {
+      serverInstance?.setBackgroundMode(true);
+    }
   });
 
+  serverInstance?.setBackgroundMode(false);
   mainWindow.loadURL(`${serverOrigin}/#overview`);
 }
 
 function registerIpcHandlers() {
   ipcMain.handle("yxdkp:get-theme", () => proxyManager.getTheme());
   ipcMain.handle("yxdkp:set-theme", (event, theme) => {
-    if (event.sender !== mainWindow?.webContents) return;
+    if (!isTrustedMainSender(event)) return { ok: false, error: "Forbidden sender" };
     proxyManager.saveTheme(theme);
-    settingsWindow?.webContents.send("yxdkp:theme-changed", proxyManager.getTheme());
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send("yxdkp:theme-changed", proxyManager.getTheme());
+    }
+    return { ok: true, theme: proxyManager.getTheme() };
   });
 
-  ipcMain.handle("yxdkp:open-settings", () => {
+  // C6 Workspace State IPC (strictly validated, partitioned, atomic, independent of proxy/theme)
+  ipcMain.handle("yxdkp:workspace-get", (event) => {
+    if (!isTrustedMainSender(event)) {
+      return { ok: false, code: "FORBIDDEN_SENDER", error: "未授权的调用来源" };
+    }
+    return workspaceStore.getState();
+  });
+
+  ipcMain.handle("yxdkp:workspace-save", async (event, patch) => {
+    if (!isTrustedMainSender(event)) {
+      return { ok: false, code: "FORBIDDEN_SENDER", error: "未授权的调用来源" };
+    }
+    return workspaceStore.savePatch(patch);
+  });
+
+  ipcMain.handle("yxdkp:workspace-migrate", async (event, payload) => {
+    if (!isTrustedMainSender(event)) {
+      return { ok: false, code: "FORBIDDEN_SENDER", error: "未授权的调用来源" };
+    }
+    return workspaceStore.migrateLegacy(payload || {});
+  });
+
+  ipcMain.handle("yxdkp:workspace-backups", async (event) => {
+    if (!isTrustedMainSender(event)) {
+      return { ok: false, code: "FORBIDDEN_SENDER", error: "未授权的调用来源" };
+    }
+    return workspaceStore.getBackups();
+  });
+
+  ipcMain.handle("yxdkp:workspace-restore", async (event, payload) => {
+    if (!isTrustedMainSender(event)) {
+      return { ok: false, code: "FORBIDDEN_SENDER", error: "未授权的调用来源" };
+    }
+    return workspaceStore.restoreBackup(payload?.slot || payload?.backupSlot, { confirm: payload?.confirm === true });
+  });
+
+  ipcMain.handle("yxdkp:fault-logs", (event, limit = 50) => {
+    if (!isTrustedMainSender(event) && !isTrustedSettingsSender(event)) {
+      return { ok: false, error: "Forbidden sender" };
+    }
+    return { ok: true, items: getRecentFaultLogs(limit) };
+  });
+
+  ipcMain.handle("yxdkp:open-settings", (event) => {
+    if (!isTrustedMainSender(event)) return { ok: false };
     openSettingsWindow();
     return { ok: true };
   });
 
-  ipcMain.handle("yxdkp:close-settings", () => {
+  ipcMain.handle("yxdkp:close-settings", (event) => {
+    if (!isTrustedSettingsSender(event)) return { ok: false };
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       settingsWindow.close();
     }
     return { ok: true };
   });
 
-  ipcMain.handle("yxdkp:open-external", (_ev, url) => {
+  ipcMain.handle("yxdkp:open-external", (event, url) => {
+    if (!isTrustedMainSender(event) && !isTrustedSettingsSender(event)) return { ok: false };
     return { ok: openExternalSafe(url) };
   });
 
-  ipcMain.handle("yxdkp:get-info", () => ({
-    version: APP_VERSION,
-    platform: process.platform,
-    arch: process.arch,
-    dataDir,
-    serverOrigin
-  }));
+  ipcMain.handle("yxdkp:get-info", (event) => {
+    if (!isTrustedMainSender(event) && !isTrustedSettingsSender(event)) return null;
+    return {
+      version: APP_VERSION,
+      platform: process.platform,
+      arch: process.arch,
+      dataDir,
+      serverOrigin
+    };
+  });
 
-  ipcMain.handle("yxdkp:settings-get", () => ({
-    ...proxyManager.getSettings(),
-    version: APP_VERSION,
-    platform: process.platform,
-    arch: process.arch,
-    dataDir
-  }));
+  ipcMain.handle("yxdkp:settings-get", (event) => {
+    if (!isTrustedSettingsSender(event)) return null;
+    return {
+      ...proxyManager.getSettings(),
+      version: APP_VERSION,
+      platform: process.platform,
+      arch: process.arch,
+      dataDir
+    };
+  });
 
-  ipcMain.handle("yxdkp:settings-save-proxy", async (_ev, payload) => {
+  ipcMain.handle("yxdkp:settings-save-proxy", async (event, payload) => {
+    if (!isTrustedSettingsSender(event)) throw new Error("Forbidden sender");
     const updated = await proxyManager.updateProxy(payload || {});
     if (serverInstance) {
       serverInstance.market.reconnectWebSocket();
@@ -346,11 +431,13 @@ function registerIpcHandlers() {
     return updated;
   });
 
-  ipcMain.handle("yxdkp:settings-test-proxy", async (_ev, payload) => {
+  ipcMain.handle("yxdkp:settings-test-proxy", async (event, payload) => {
+    if (!isTrustedSettingsSender(event)) throw new Error("Forbidden sender");
     return proxyManager.testConnectivity(payload || null);
   });
 
-  ipcMain.handle("yxdkp:open-data-dir", async () => {
+  ipcMain.handle("yxdkp:open-data-dir", async (event) => {
+    if (!isTrustedSettingsSender(event) && !isTrustedMainSender(event)) return { ok: false };
     await shell.openPath(dataDir);
     return { ok: true };
   });
@@ -359,6 +446,9 @@ function registerIpcHandlers() {
 async function shutdownServer() {
   if (shutdownPromise) return shutdownPromise;
   shutdownPromise = (async () => {
+    if (workspaceStore) {
+      await workspaceStore.flush().catch(() => {});
+    }
     if (serverInstance) {
       const target = serverInstance;
       serverInstance = null;
@@ -368,7 +458,6 @@ async function shutdownServer() {
   return shutdownPromise;
 }
 
-// Single-instance lock: focus existing window on second launch
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -383,7 +472,6 @@ if (!gotSingleInstanceLock) {
     }
   });
 
-  // Supply credentials only if user configured an authenticated proxy
   app.on("login", (event, _webContents, _details, authInfo, callback) => {
     if (!authInfo?.isProxy || !proxyManager) return;
     const creds = proxyManager.getActiveProxyCredentials();
@@ -427,9 +515,11 @@ if (!gotSingleInstanceLock) {
       const userDataDir = app.getPath("userData");
       dataDir = join(userDataDir, "data");
       const settingsPath = join(userDataDir, "desktop-settings.json");
+      const workspacePath = join(userDataDir, "workspace-state.json");
 
-      // Isolated Chromium session solely for backend upstream network fetches & proxy resolution.
-      // Main BrowserWindow keeps defaultSession untouched so localhost:port never gets proxied.
+      workspaceStore = new WorkspaceStore(workspacePath);
+      await workspaceStore.init();
+
       const upstreamSession = session.fromPartition("yxdkp-upstream", { cache: false });
       proxyManager = new DesktopProxyManager({ settingsPath, upstreamSession });
       await proxyManager.apply();

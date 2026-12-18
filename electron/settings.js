@@ -10,7 +10,16 @@ const saveBtn = document.getElementById("saveBtn");
 const cancelBtn = document.getElementById("cancelBtn");
 const openDataDirBtn = document.getElementById("openDataDirBtn");
 
+const VALID_THEMES = new Set(["black-yellow", "black-red", "dark", "light"]);
 let currentMode = "system";
+
+function applyThemeSafe(theme) {
+  const next = VALID_THEMES.has(theme) ? theme : "black-yellow";
+  // Theme update ONLY changes data-theme attribute — never resets unsaved form fields or triggers save/test (B5.2)
+  if (document.documentElement.dataset.theme !== next) {
+    document.documentElement.dataset.theme = next;
+  }
+}
 
 function setStatus(text, type = "") {
   statusMsgEl.textContent = text || "";
@@ -57,8 +66,8 @@ function renderProbeResults(res) {
 async function init() {
   try {
     const state = await window.yxdkpSettings.getState();
-    document.documentElement.dataset.theme = state.theme;
-    versionBadgeEl.textContent = `v${state.version || "1.0.0"} · ${state.platform}/${state.arch}`;
+    applyThemeSafe(state.theme);
+    versionBadgeEl.textContent = `v${state.version || "1.0.4"} · ${state.platform}/${state.arch}`;
     dataDirTextEl.textContent = state.dataDir || "";
     proxyUrlInput.value = state.proxyUrl || "";
     updateModeUi(state.proxyMode || "system");
@@ -75,10 +84,17 @@ modeGroup.addEventListener("click", (ev) => {
   if (opt.dataset.mode === "manual") proxyUrlInput.focus();
 });
 
+modeGroup.addEventListener("change", (ev) => {
+  const input = ev.target.closest('input[name="proxyMode"]');
+  if (!input) return;
+  updateModeUi(input.value);
+  if (input.value === "manual") proxyUrlInput.focus();
+});
+
 testBtn.addEventListener("click", async () => {
   testBtn.disabled = true;
   saveBtn.disabled = true;
-  setStatus("正在检测 Binance 行情与快讯连通性…");
+  setStatus("正在检测行情与快讯数据源连通性…");
   try {
     const res = await window.yxdkpSettings.testProxy({
       proxyMode: currentMode,
@@ -126,7 +142,7 @@ cancelBtn.addEventListener("click", () => {
 });
 
 window.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape") {
+  if (ev.key === "Escape" && !ev.isComposing) {
     window.yxdkpSettings.closeWindow().catch(() => {});
   }
 });
