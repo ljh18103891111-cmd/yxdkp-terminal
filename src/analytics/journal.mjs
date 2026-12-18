@@ -1,8 +1,9 @@
 /**
  * Signal Journal & 4H Outcome Evaluator for Yxdkp terminal.
  * - Deduplicates signals by `${id}:${barTime}` and appends to `data/signals-journal.jsonl`.
- * - Evaluates open signals against subsequent 4H bars (TP hit, SL hit, or N-bar expiry).
- * - Computes per-instrument win rate, average R-multiple, and sample count.
+ * - Evaluates open signals strictly against subsequent CLOSED 4H bars (TP hit, SL hit, or N-bar expiry).
+ * - Conservative same-bar tie-breaker: if both SL and TP touched in the same bar, SL hits first.
+ * - Consistent win-rate formula: wins = tpWins + expiredWins, denominator = closed (null when closed === 0).
  */
 
 import { existsSync } from "node:fs";
@@ -12,21 +13,33 @@ import { atomicWriteJson } from "../storage/store.mjs";
 import { createLogger } from "../utils/logger.mjs";
 
 const log = createLogger("signal-journal");
-const DEFAULT_HORIZON_BARS = 18; // 18 * 4H = 72 hours (3 days)
+export const DEFAULT_HORIZON_BARS = 18; // 18 * 4H = 72 hours (3 days)
+const FOUR_HOURS_MS = 4 * 60 * 60_000;
 
 /**
- * Pure evaluator: given a directional signal entry and subsequent 4H bars,
- * returns the closed outcome { status, outcome, rMultiple, exitPrice, exitTime, barsHeld }
+ * Pure evaluator: given a directional signal entry and subsequent CLOSED 4H bars,
+ * returns the closed outcome { status, outcome, rMultiple, exitPrice, exitTime, barsHeld, tieBreaker? }
  * or null if the signal is still open.
  */
-export function evaluateSignalAgainstBars(entry, bars, maxHorizonBars = DEFAULT_HORIZON_BARS) {
+export function evaluateSignalAgainstBars(
+  entry,
+  bars,
+  maxHorizonBars = DEFAULT_HORIZON_BARS,
+  { nowMs = null } = {}
+) {
   if (!entry || (entry.direction !== "long" && entry.direction !== "short")) return null;
   if (!Number.isFinite(entry.entry) || !Number.isFinite(entry.stopLoss) || !Number.isFinite(entry.takeProfit)) return null;
   const risk = Math.abs(entry.entry - entry.stopLoss);
   if (risk <= 0) return null;
 
   const subsequent = (bars || [])
-    .filter((b) => Number.isFinite(b.time) && b.time > entry.barTime)
+    .filter((b) => {
+      if (!b || !Number.isFinite(b.time) || b.time <= entry.barTime) return false;
+      if (b.isClosed === false) return false;
+      if (nowMs !== null && Number.isFinite(b.closeTime) && b.closeTime > nowMs) return false;
+      if (nowMs !== null && b.closeTime == null && b.time + FOUR_HOURS_MS > nowMs) return false;
+      return Number.isFinite(b.high) && Number.isFinite(b.low) && Number.isFinite(b.close);
+    })
     .sort((a, b) => a.time - b.time);
 
   const horizon = Math.max(1, Number(maxHorizonBars) || DEFAULT_HORIZON_BARS);
@@ -39,21 +52,51 @@ export function evaluateSignalAgainstBars(entry, bars, maxHorizonBars = DEFAULT_
       const hitTp = b.high >= entry.takeProfit;
       // Conservative tie-breaker: if both touched within same bar, assume stop-loss first
       if (hitSl) {
-        return { status: "closed", outcome: "loss", rMultiple: -1, exitPrice: entry.stopLoss, exitTime: b.time, barsHeld: i + 1 };
+        return {
+          status: "closed",
+          outcome: "loss",
+          rMultiple: -1,
+          exitPrice: entry.stopLoss,
+          exitTime: b.time,
+          barsHeld: i + 1,
+          ...(hitTp ? { tieBreaker: "sl_first" } : {})
+        };
       }
       if (hitTp) {
         const r = Math.abs(entry.takeProfit - entry.entry) / risk;
-        return { status: "closed", outcome: "win", rMultiple: Number(r.toFixed(2)), exitPrice: entry.takeProfit, exitTime: b.time, barsHeld: i + 1 };
+        return {
+          status: "closed",
+          outcome: "win",
+          rMultiple: Number(r.toFixed(2)),
+          exitPrice: entry.takeProfit,
+          exitTime: b.time,
+          barsHeld: i + 1
+        };
       }
     } else {
       const hitSl = b.high >= entry.stopLoss;
       const hitTp = b.low <= entry.takeProfit;
       if (hitSl) {
-        return { status: "closed", outcome: "loss", rMultiple: -1, exitPrice: entry.stopLoss, exitTime: b.time, barsHeld: i + 1 };
+        return {
+          status: "closed",
+          outcome: "loss",
+          rMultiple: -1,
+          exitPrice: entry.stopLoss,
+          exitTime: b.time,
+          barsHeld: i + 1,
+          ...(hitTp ? { tieBreaker: "sl_first" } : {})
+        };
       }
       if (hitTp) {
         const r = Math.abs(entry.entry - entry.takeProfit) / risk;
-        return { status: "closed", outcome: "win", rMultiple: Number(r.toFixed(2)), exitPrice: entry.takeProfit, exitTime: b.time, barsHeld: i + 1 };
+        return {
+          status: "closed",
+          outcome: "win",
+          rMultiple: Number(r.toFixed(2)),
+          exitPrice: entry.takeProfit,
+          exitTime: b.time,
+          barsHeld: i + 1
+        };
       }
     }
   }
@@ -74,6 +117,35 @@ export function evaluateSignalAgainstBars(entry, bars, maxHorizonBars = DEFAULT_
   }
 
   return null;
+}
+
+function summarizeEntries(list) {
+  const closed = list.filter((e) => e.status === "closed");
+  const open = list.length - closed.length;
+  const tpWins = closed.filter((e) => e.outcome === "win").length;
+  const expiredWins = closed.filter((e) => e.outcome === "expired" && Number(e.rMultiple) > 0).length;
+  const expiredLosses = closed.filter((e) => e.outcome === "expired" && Number(e.rMultiple) <= 0).length;
+  const losses = closed.filter((e) => e.outcome === "loss").length;
+  const expired = expiredWins + expiredLosses;
+  const wins = tpWins + expiredWins; // Matches winRatePct numerator exactly!
+  const sumR = closed.reduce((acc, e) => acc + (Number.isFinite(e.rMultiple) ? e.rMultiple : 0), 0);
+  return {
+    samples: list.length,
+    totalSamples: list.length,
+    closed: closed.length,
+    open,
+    wins,
+    countedWins: wins,
+    tpWins,
+    expiredWins,
+    expiredLosses,
+    losses,
+    expired,
+    winDefinition: "tp_or_positive_expiry",
+    winFormula: "(tpWins + expiredWins) / closed",
+    winRatePct: closed.length > 0 ? Number(((wins / closed.length) * 100).toFixed(1)) : null,
+    avgR: closed.length > 0 ? Number((sumR / closed.length).toFixed(2)) : null
+  };
 }
 
 export class SignalJournal {
@@ -115,7 +187,11 @@ export class SignalJournal {
     return next;
   }
 
-  async recordSignals(signals = []) {
+  async flush() {
+    await this._writeQueue.catch(() => {});
+  }
+
+  async recordSignals(signals = [], { nowMs = Date.now() } = {}) {
     const fresh = [];
     for (const sig of signals) {
       if (!sig || (sig.direction !== "long" && sig.direction !== "short")) continue;
@@ -138,7 +214,7 @@ export class SignalJournal {
         stopLoss: sig.stopLoss,
         takeProfit: sig.takeProfit,
         riskReward: sig.riskReward,
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(nowMs).toISOString(),
         status: "open",
         outcome: null,
         rMultiple: null,
@@ -160,16 +236,17 @@ export class SignalJournal {
     return fresh;
   }
 
-  async evaluateWithBarsMap(barsBySymbol) {
+  async evaluateWithBarsMap(barsBySymbol, { nowMs = null } = {}) {
     if (!barsBySymbol || barsBySymbol.size === 0) return 0;
     let updatedCount = 0;
+    const evalIso = new Date(nowMs ?? Date.now()).toISOString();
     for (const entry of this.entries) {
       if (entry.status !== "open") continue;
       const bars = barsBySymbol.get(entry.futuresSymbol) || barsBySymbol.get(entry.instrumentId);
       if (!bars || !bars.length) continue;
-      const res = evaluateSignalAgainstBars(entry, bars, this.maxHorizonBars);
+      const res = evaluateSignalAgainstBars(entry, bars, this.maxHorizonBars, { nowMs });
       if (res) {
-        Object.assign(entry, res, { evaluatedAt: new Date().toISOString() });
+        Object.assign(entry, res, { evaluatedAt: evalIso });
         updatedCount += 1;
       }
     }
@@ -181,37 +258,71 @@ export class SignalJournal {
     return updatedCount;
   }
 
+  getPreviousEntry(instrumentId, beforeBarTime = Infinity) {
+    let best = null;
+    for (const e of this.entries) {
+      if (e.instrumentId !== instrumentId) continue;
+      if (Number.isFinite(beforeBarTime) && e.barTime >= beforeBarTime) continue;
+      if (!best || e.barTime > best.barTime) best = e;
+    }
+    return best ? { ...best } : null;
+  }
+
   getInstrumentStats(instrumentId) {
     const list = this.entries.filter((e) => e.instrumentId === instrumentId);
-    const closed = list.filter((e) => e.status === "closed");
-    const wins = closed.filter((e) => e.outcome === "win" || (e.outcome === "expired" && (e.rMultiple || 0) > 0)).length;
-    const tpWins = closed.filter((e) => e.outcome === "win").length;
-    const losses = closed.filter((e) => e.outcome === "loss").length;
-    const expired = closed.filter((e) => e.outcome === "expired").length;
-    const open = list.length - closed.length;
-    const sumR = closed.reduce((acc, e) => acc + (Number.isFinite(e.rMultiple) ? e.rMultiple : 0), 0);
-    return {
-      samples: list.length,
-      closed: closed.length,
-      open,
-      wins: tpWins,
-      losses,
-      expired,
-      winRatePct: closed.length > 0 ? Number(((wins / closed.length) * 100).toFixed(1)) : null,
-      avgR: closed.length > 0 ? Number((sumR / closed.length).toFixed(2)) : null
-    };
+    return summarizeEntries(list);
   }
 
   getSummary() {
-    const closed = this.entries.filter((e) => e.status === "closed");
-    const wins = closed.filter((e) => e.outcome === "win" || (e.outcome === "expired" && (e.rMultiple || 0) > 0)).length;
-    const sumR = closed.reduce((acc, e) => acc + (Number.isFinite(e.rMultiple) ? e.rMultiple : 0), 0);
-    return {
-      totalSamples: this.entries.length,
-      closed: closed.length,
-      open: this.entries.length - closed.length,
-      winRatePct: closed.length > 0 ? Number(((wins / closed.length) * 100).toFixed(1)) : null,
-      avgR: closed.length > 0 ? Number((sumR / closed.length).toFixed(2)) : null
-    };
+    return summarizeEntries(this.entries);
+  }
+
+  getFilteredSummary({ instrumentId = "", direction = "" } = {}) {
+    let list = this.entries;
+    if (instrumentId) list = list.filter((e) => e.instrumentId === instrumentId || e.symbol === instrumentId);
+    if (direction === "long" || direction === "short") list = list.filter((e) => e.direction === direction);
+    return summarizeEntries(list);
+  }
+
+  getHistory({ instrumentId = "", direction = "", status = "", limit = 100 } = {}) {
+    let list = this.entries;
+    if (instrumentId) list = list.filter((e) => e.instrumentId === instrumentId || e.symbol === instrumentId);
+    if (direction === "long" || direction === "short") list = list.filter((e) => e.direction === direction);
+    if (status === "open" || status === "closed") list = list.filter((e) => e.status === status);
+    const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    return [...list]
+      .sort((a, b) => (b.barTime || 0) - (a.barTime || 0))
+      .slice(0, safeLimit)
+      .map((e) => ({ ...e }));
+  }
+
+  getEquityCurve({ instrumentId = "", direction = "" } = {}) {
+    let closed = this.entries.filter((e) => e.status === "closed" && Number.isFinite(e.rMultiple));
+    if (instrumentId) closed = closed.filter((e) => e.instrumentId === instrumentId || e.symbol === instrumentId);
+    if (direction === "long" || direction === "short") closed = closed.filter((e) => e.direction === direction);
+    closed.sort((a, b) => (a.exitTime || a.barTime) - (b.exitTime || b.barTime));
+    let cumulativeR = 0;
+    return closed.map((e, idx) => {
+      cumulativeR = Number((cumulativeR + e.rMultiple).toFixed(2));
+      return {
+        index: idx + 1,
+        signalKey: e.key || `${e.id}:${e.barTime}`,
+        id: e.id,
+        instrumentId: e.instrumentId,
+        symbol: e.symbol,
+        direction: e.direction,
+        strength: e.strength ?? null,
+        entry: e.entry ?? null,
+        exitPrice: e.exitPrice ?? null,
+        barsHeld: e.barsHeld ?? null,
+        barTime: e.barTime,
+        exitTime: e.exitTime,
+        createdAt: e.createdAt || null,
+        evaluatedAt: e.evaluatedAt || null,
+        outcome: e.outcome,
+        rMultiple: e.rMultiple,
+        cumulativeR
+      };
+    });
   }
 }

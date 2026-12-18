@@ -2,15 +2,23 @@
  * Analytics Engine for Yxdkp terminal:
  * - Technical indicators (SMA, EMA, RSI, MACD, Bollinger, ATR, Drawdown, Seasonality)
  * - Divergence detection
- * - Cycle Scan (5 macro scenarios) & 1Y Value Discovery
+ * - Cycle Scan (fast/all/watchlist/groups/symbols, bounded concurrency, cancellable jobs, history)
  * - Pairs Ratios with historical Z-Score
- * - Alert Expression Parser & 1Y Backtester
+ * - Alert Expression Parser & 1Y Backtester (sharing checkAlertCrossing with AlertEngine)
  * - Risk Radar, Market Regime, Smart Briefing, Sector Rotation, Macro Dashboard, Economic Calendar
- * - Pluggable Baseline Trading Signals (clean scaffold for future strategy tuning)
+ * - Read-only Trading Signals + Dedicated 4H Signal Scheduler (decoupled from page views)
  * - Instant Local Quantitative Research Summary (for Detail Drawer)
  */
 
+import crypto from "node:crypto";
 import { CURATED_INSTRUMENTS, GROUP_MODELS, LINKED_ASSETS, MACRO_SCENARIOS, PAIR_PRESETS } from "../config/instruments.mjs";
+import { checkAlertCrossing, toFiniteNumberOrNull } from "../alerts/engine.mjs";
+import { DEFAULT_HORIZON_BARS } from "./journal.mjs";
+import { createLogger } from "../utils/logger.mjs";
+
+const log = createLogger("analytics");
+const FOUR_HOURS_MS = 4 * 60 * 60_000;
+const FAST_SCAN_LIMIT = 28;
 
 // ── Math & Indicator Primitives ──
 
@@ -116,8 +124,6 @@ export function maxDrawdownRatio(closes) {
   return { maxDrawdown: maxDd, currentDrawdown: currentDd, peak };
 }
 
-// All Binance perpetuals (crypto + TradFi) trade 24/7/365, so "1 year" is
-// 365 daily bars instead of the 252-session equity convention.
 const SESSIONS_PER_YEAR = {
   "1m": 525_600,
   "5m": 105_120,
@@ -170,7 +176,6 @@ export function computeBarStats(bars, interval = "1d") {
   const boll = bollinger(closes, 20, 2);
   const atr14 = atr(bars, 14);
 
-  // Monthly seasonality (average monthly return)
   const monthBuckets = Array.from({ length: 12 }, () => []);
   for (let i = 1; i < bars.length; i++) {
     const dt = new Date(bars[i].time);
@@ -183,13 +188,23 @@ export function computeBarStats(bars, interval = "1d") {
     samples: vals.length
   }));
 
+  const rangeWindowLabel = sufficient1y
+    ? "1Y"
+    : interval === "1w"
+      ? `近 ${n} 周（不足 1 年）`
+      : interval === "1d"
+        ? `近 ${n} 日（不足 1 年）`
+        : `近 ${n} 根 ${interval}（短周期）`;
+
   return {
     last,
+    interval,
     observations: n,
     coverage: {
       bars: n,
       sufficient1y,
-      sufficientSma200
+      sufficientSma200,
+      rangeWindowLabel
     },
     start: bars[0]?.date,
     end: bars[n - 1]?.date,
@@ -211,6 +226,7 @@ export function computeBarStats(bars, interval = "1d") {
     annualVol,
     low1y,
     high1y,
+    rangeWindowLabel,
     rangePosition: high1y !== low1y ? Number((((last - low1y) / (high1y - low1y)) * 100).toFixed(1)) : 50,
     zScore1y: sd1y > 0 ? Number(((last - mean1y) / sd1y).toFixed(2)) : 0,
     maxDrawdown: dd.maxDrawdown,
@@ -222,10 +238,6 @@ export function computeBarStats(bars, interval = "1d") {
 
 // ── Divergence Detection (Fractal Swing Points) ──
 
-/**
- * Identify fractal swing highs and swing lows where a bar is an extremum
- * relative to `left` bars before it and `right` bars after it (default 3..5).
- */
 export function findSwingPoints(bars, { left = 3, right = 3, startIndex = 14 } = {}) {
   const n = bars?.length || 0;
   const swingHighs = [];
@@ -341,13 +353,12 @@ export function detectDivergence(bars, { left = 3, right = 3, lookback = 90 } = 
   };
 }
 
-// ── Alert Expression Parser & Backtest ──
+// ── Alert Expression Parser & Unified 1Y Backtester (A3 & C4) ──
 
 export function parseAlertExpression(input) {
   const raw = String(input || "").trim();
   if (!raw) return null;
 
-  // Match: "BTC > 70000", "黄金 < 3500", "NVDA +5%", "ETH 突破 3000"
   const pctMatch = raw.match(/^(.+?)\s*([+-]\d+(?:\.\d+)?)\s*%$/);
   if (pctMatch) {
     const val = Number(pctMatch[2]);
@@ -380,46 +391,206 @@ export function parseAlertExpression(input) {
   return null;
 }
 
-export function backtestAlert(parsed, bars) {
-  if (!parsed || !bars || bars.length < 10) return null;
-  let hits = 0;
-  let lastHitDate = null;
-  const total = bars.length;
+/**
+ * Historical crossing backtester using the exact same `checkAlertCrossing` logic
+ * as the live AlertEngine.
+ * - Calendar 1Y date range (default 365 days) including required preceding baseline bars.
+ * - Denominator is `comparablePairs` (adjacent valid comparable observation pairs).
+ * - Never coerces missing/null values into 0; resets baseline across gaps.
+ * - Always returns a structured object (never null) even when history is empty or short.
+ */
+export function backtestAlert(parsed, bars, { lookbackDays = 365, interval = "1d", is24x7 = true } = {}) {
+  const isPctOp = parsed?.op === "+%" || parsed?.op === "-%";
+  const approximationNote = isPctOp
+    ? "基于日线收盘涨跌幅的穿越近似回测，无法精确还原盘中路径或实时滚动 24 小时涨跌幅"
+    : "基于日线收盘价序列的穿越近似回测（与实时逐笔穿越判定口径一致，日线不反映盘中上下影线瞬时触及）";
 
-  for (let i = 1; i < total; i++) {
-    const b = bars[i];
-    const prev = bars[i - 1];
-    let triggered = false;
-    if (parsed.op === ">" || parsed.op === ">=") {
-      triggered = b.high >= parsed.threshold && prev.close < parsed.threshold;
-    } else if (parsed.op === "<" || parsed.op === "<=") {
-      triggered = b.low <= parsed.threshold && prev.close > parsed.threshold;
-    } else if (parsed.op === "+%") {
-      const chg = prev.close > 0 ? ((b.close - prev.close) / prev.close) * 100 : 0;
-      triggered = chg >= parsed.threshold;
-    } else if (parsed.op === "-%") {
-      const chg = prev.close > 0 ? ((b.close - prev.close) / prev.close) * 100 : 0;
-      triggered = chg <= -parsed.threshold;
-    }
-    if (triggered) {
-      hits += 1;
-      lastHitDate = b.date;
+  if (!parsed) {
+    return {
+      status: "invalid_expression",
+      expression: "",
+      granularity: interval,
+      startDate: null,
+      endDate: null,
+      coverageDays: 0,
+      fullYearCovered: false,
+      observations: 0,
+      comparablePairs: 0,
+      gapCount: 0,
+      hits: 0,
+      hitRatePct: null,
+      lastHitDate: null,
+      hitDates: [],
+      approximationNote,
+      summary: "预警表达式无效，无法回测"
+    };
+  }
+
+  const rawList = Array.isArray(bars) ? bars : [];
+  if (rawList.length === 0) {
+    return {
+      status: "no_data",
+      expression: parsed.raw,
+      granularity: interval,
+      startDate: null,
+      endDate: null,
+      coverageDays: 0,
+      fullYearCovered: false,
+      observations: 0,
+      comparablePairs: 0,
+      gapCount: 0,
+      hits: 0,
+      hitRatePct: null,
+      lastHitDate: null,
+      hitDates: [],
+      approximationNote,
+      summary: "暂无可用历史 K 线数据，无法完成回测"
+    };
+  }
+
+  // Sort ascending by time and deduplicate identical timestamps
+  const deduped = [];
+  const sorted = [...rawList].sort((a, b) => (Number(a?.time) || 0) - (Number(b?.time) || 0));
+  for (const b of sorted) {
+    if (!b) continue;
+    if (deduped.length > 0 && Number.isFinite(b.time) && deduped[deduped.length - 1].time === b.time) {
+      deduped[deduped.length - 1] = b;
+    } else {
+      deduped.push(b);
     }
   }
 
+  // Determine 1-year window anchored on latest bar, retaining needed preceding bars for baseline
+  const lastBar = deduped[deduped.length - 1];
+  const endTimeMs = Number.isFinite(lastBar?.time) ? lastBar.time : Date.parse(`${lastBar?.date}T00:00:00Z`);
+  const windowStartMs = Number.isFinite(endTimeMs) && lookbackDays > 0
+    ? endTimeMs - lookbackDays * 86_400_000
+    : -Infinity;
+
+  let firstInWindowIdx = deduped.findIndex((b) => {
+    const t = Number.isFinite(b.time) ? b.time : Date.parse(`${b.date}T00:00:00Z`);
+    return !Number.isFinite(t) || t >= windowStartMs;
+  });
+  if (firstInWindowIdx < 0) firstInWindowIdx = 0;
+
+  // Include 1 preceding bar for price ops (or 2 for % ops so the first window bar has both prev & curr return)
+  const leadBars = isPctOp ? 2 : 1;
+  const sliceStart = Math.max(0, firstInWindowIdx - leadBars);
+  const working = deduped.slice(sliceStart);
+  const evalStartIdx = firstInWindowIdx - sliceStart;
+
+  // Build normalized observations aligned with AlertEngine
+  let gapCount = 0;
+  const observations = working.map((b, i) => {
+    const close = toFiniteNumberOrNull(b?.close ?? b?.price);
+    const hasExplicitPct = b && Object.prototype.hasOwnProperty.call(b, "changePercent");
+    let changePercent = null;
+    if (hasExplicitPct) {
+      changePercent = toFiniteNumberOrNull(b.changePercent);
+    } else if (i > 0) {
+      const prevClose = toFiniteNumberOrNull(working[i - 1]?.close ?? working[i - 1]?.price);
+      if (close !== null && prevClose !== null && prevClose > 0) {
+        changePercent = ((close - prevClose) / prevClose) * 100;
+      }
+    }
+    const date = b?.date || (Number.isFinite(b?.time) ? new Date(b.time).toISOString().slice(0, 10) : null);
+    const time = Number.isFinite(b?.time) ? b.time : (date ? Date.parse(`${date}T00:00:00Z`) : null);
+    return { price: close, changePercent, date, time };
+  });
+
+  // Count gaps inside the window
+  const windowBars = observations.slice(evalStartIdx);
+  const validWindowObs = windowBars.filter((o) => (isPctOp ? o.changePercent !== null || o.price !== null : o.price !== null));
+  for (let i = 0; i < windowBars.length; i++) {
+    const o = windowBars[i];
+    if (o.price === null && (!isPctOp || o.changePercent === null)) {
+      gapCount += 1;
+    } else if (i > 0 && interval === "1d" && Number.isFinite(o.time) && Number.isFinite(windowBars[i - 1].time)) {
+      const deltaDays = Math.round((o.time - windowBars[i - 1].time) / 86_400_000);
+      const maxExpectedGap = is24x7 ? 1 : 4; // weekends/holidays for FX/TradFi
+      if (deltaDays > maxExpectedGap) {
+        gapCount += deltaDays - 1;
+      }
+    }
+  }
+
+  let comparablePairs = 0;
+  let hits = 0;
+  let lastHitDate = null;
+  const hitDates = [];
+
+  // Compare adjacent pairs whose current observation falls within the target evaluation window
+  const loopStart = Math.max(1, evalStartIdx);
+  for (let i = loopStart; i < observations.length; i++) {
+    const prevObs = observations[i - 1];
+    const currObs = observations[i];
+    const check = checkAlertCrossing(parsed, prevObs, currObs);
+    if (!check.comparable) continue;
+    comparablePairs += 1;
+    if (check.crossed) {
+      hits += 1;
+      lastHitDate = currObs.date;
+      if (currObs.date) hitDates.push(currObs.date);
+    }
+  }
+
+  const startDate = validWindowObs[0]?.date || windowBars[0]?.date || null;
+  const endDate = validWindowObs[validWindowObs.length - 1]?.date || windowBars[windowBars.length - 1]?.date || null;
+  const coverageDays =
+    startDate && endDate
+      ? Math.max(1, Math.round((Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86_400_000) + 1)
+      : 0;
+  const fullYearCovered = coverageDays >= 350 && validWindowObs.length >= (is24x7 ? 340 : 230);
+
+  if (comparablePairs === 0) {
+    return {
+      status: "insufficient_data",
+      expression: parsed.raw,
+      granularity: interval,
+      startDate,
+      endDate,
+      coverageDays,
+      fullYearCovered: false,
+      observations: validWindowObs.length,
+      comparablePairs: 0,
+      gapCount,
+      hits: 0,
+      hitRatePct: null,
+      lastHitDate: null,
+      hitDates: [],
+      approximationNote,
+      summary: `样本不足（仅 ${validWindowObs.length} 条观测，有效比较次数 0），无法计算历史穿越频率`
+    };
+  }
+
+  const hitRatePct = Number(((hits / comparablePairs) * 100).toFixed(2));
+  const coverageText = startDate && endDate
+    ? `${startDate} 至 ${endDate}（覆盖 ${coverageDays} 天${fullYearCovered ? "，满 1 年" : "，不足 1 年"}）`
+    : `共 ${validWindowObs.length} 条观测`;
+
   return {
+    status: "ok",
     expression: parsed.raw,
-    observations: total,
+    granularity: interval,
+    startDate,
+    endDate,
+    coverageDays,
+    fullYearCovered,
+    observations: validWindowObs.length,
+    comparablePairs,
+    gapCount,
     hits,
-    hitRatePct: Number(((hits / total) * 100).toFixed(2)),
+    hitRatePct,
     lastHitDate,
+    hitDates: hitDates.slice(-20),
+    approximationNote,
     summary: hits > 0
-      ? `近 ${total} 根日线触发 ${hits} 次（频率 ${((hits / total) * 100).toFixed(1)}%），最近触发于 ${lastHitDate}`
-      : `近 ${total} 根日线内尚未触发过该条件（属于极端/新区间阈值）`
+      ? `${coverageText}，有效比较 ${comparablePairs} 次，穿越触发 ${hits} 次（频率 ${hitRatePct.toFixed(1)}%），最近触发于 ${lastHitDate}`
+      : `${coverageText}，有效比较 ${comparablePairs} 次内尚未触发（属于极端或新区间阈值）`
   };
 }
 
-// ── Cycle Scan & Value Discovery ──
+// ── Cycle Scan & Market Sessions ──
 
 function computeMacroScore(group, scenarioId) {
   const scenario = MACRO_SCENARIOS[scenarioId] || MACRO_SCENARIOS.baseline;
@@ -435,17 +606,12 @@ function computeMacroScore(group, scenarioId) {
   return Math.max(0, Math.min(100, Math.round(50 + raw * 30)));
 }
 
-/**
- * Compute live market session status with accurate IANA timezone / DST handling
- * (specifically America/New_York EDT vs EST for US equity sessions).
- */
 export function getMarketSessions(now = new Date()) {
   const dt = now instanceof Date ? now : new Date(now);
   const utcHour = dt.getUTCHours();
   const utcDay = dt.getUTCDay();
   const isUtcWeekend = utcDay === 0 || utcDay === 6;
 
-  // US Equity session in America/New_York (Mon-Fri 09:30 - 16:00 ET, auto-DST)
   const nyParts = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/New_York",
     weekday: "short",
@@ -465,7 +631,6 @@ export function getMarketSessions(now = new Date()) {
   const usOpen = !nyIsWeekend && nyTotalMin >= 9 * 60 + 30 && nyTotalMin < 16 * 60;
   const usHours = isDst ? "21:30-04:00 CST (夏令时 EDT)" : "22:30-05:00 CST (冬令时 EST)";
 
-  // Europe session in Europe/London (Mon-Fri 08:00 - 16:30 local, auto-DST)
   const lonParts = new Intl.DateTimeFormat("en-US", {
     timeZone: "Europe/London",
     weekday: "short",
@@ -489,26 +654,217 @@ export function getMarketSessions(now = new Date()) {
   };
 }
 
+export const SIGNAL_UNIVERSE = Object.freeze([
+  { id: "bitcoin", market: "crypto" },
+  { id: "ethereum", market: "crypto" },
+  { id: "solana", market: "crypto" },
+  { id: "binancecoin", market: "crypto" },
+  { id: "ripple", market: "crypto" },
+  { id: "dogecoin", market: "crypto" },
+  { id: "nvda", market: "stocks" },
+  { id: "tsla", market: "stocks" },
+  { id: "aapl", market: "stocks" },
+  { id: "msft", market: "stocks" },
+  { id: "spx", market: "stocks" },
+  { id: "ndq", market: "stocks" },
+  { id: "tencent", market: "stocks" },
+  { id: "openai", market: "stocks" },
+  { id: "xauusd", market: "metals-energy" },
+  { id: "xagusd", market: "metals-energy" },
+  { id: "cl-f", market: "metals-energy" },
+  { id: "bz-f", market: "metals-energy" },
+  { id: "ng-f", market: "metals-energy" },
+  { id: "copper", market: "metals-energy" }
+]);
+
+export function compareScanRuns(prevRun, nextRun) {
+  if (!prevRun || !nextRun) return null;
+  const paramKeys = ["scenario", "range", "interval", "scope", "minScore", "sort"];
+  const paramChanges = [];
+  for (const k of paramKeys) {
+    const a = prevRun.params?.[k];
+    const b = nextRun.params?.[k];
+    if (JSON.stringify(a) !== JSON.stringify(b)) {
+      paramChanges.push({ param: k, from: a, to: b });
+    }
+  }
+  const prevMap = new Map((prevRun.items || []).map((i) => [i.id, i]));
+  const nextMap = new Map((nextRun.items || []).map((i) => [i.id, i]));
+  const instrumentChanges = [];
+  for (const [id, curr] of nextMap.entries()) {
+    const old = prevMap.get(id);
+    if (!old) {
+      instrumentChanges.push({ id, symbol: curr.symbol, change: "added", score: curr.score, stage: curr.stage });
+    } else if (old.score !== curr.score || old.stage !== curr.stage) {
+      instrumentChanges.push({
+        id,
+        symbol: curr.symbol,
+        change: "updated",
+        scoreDelta: curr.score - old.score,
+        fromScore: old.score,
+        toScore: curr.score,
+        fromStage: old.stage,
+        toStage: curr.stage
+      });
+    }
+  }
+  for (const [id, old] of prevMap.entries()) {
+    if (!nextMap.has(id)) {
+      instrumentChanges.push({ id, symbol: old.symbol, change: "removed", fromScore: old.score, fromStage: old.stage });
+    }
+  }
+  return {
+    fromRunId: prevRun.runId,
+    toRunId: nextRun.runId,
+    paramChanges,
+    hasParamChanges: paramChanges.length > 0,
+    instrumentChanges
+  };
+}
+
 export class AnalyticsEngine {
-  constructor({ marketEngine, newsAggregator, calendarFeed, signalJournal } = {}) {
+  constructor({ marketEngine, newsAggregator, calendarFeed, signalJournal, store = null, clock = () => Date.now() } = {}) {
     this.market = marketEngine;
     this.news = newsAggregator;
     this.calendarFeed = calendarFeed;
     this.signalJournal = signalJournal || null;
+    this.store = store || null;
+    this.clock = clock;
+
     this.cycleCache = new Map();
     this.valueCache = { ts: 0, data: null };
     this.signalCache = { ts: 0, data: null };
+
+    // Cancellable cycle scan jobs
+    this.scanJobs = new Map();
+
+    // Dedicated 4H Signal Scheduler state (decoupled from GET /api/trading-signals)
+    this._signalSchedulerRunning = false;
+    this._signalTimer = null;
+    this._signalCyclePromise = null;
+    this._signalSchedulerMeta = {
+      running: false,
+      lastRunAt: null,
+      lastBucketTime: null,
+      lastRecordedCount: 0,
+      lastEvaluatedCount: 0,
+      lastError: null,
+      nextRunAt: null
+    };
+  }
+
+  _isScannableQuote(q) {
+    if (!q || typeof q !== "object") return false;
+    return Boolean(q.futuresSymbol || this.market.isFxFallbackInstrument?.(q));
+  }
+
+  _collectScanPool({ scope = "fast", groups = [], symbols = [], watchlistGroup = "" } = {}) {
+    const groupsArr = Array.isArray(groups)
+      ? groups.map((s) => String(s || "").trim()).filter(Boolean)
+      : String(groups || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const symbolsArr = Array.isArray(symbols)
+      ? symbols.map((s) => String(s || "").trim()).filter(Boolean)
+      : String(symbols || "").split(",").map((s) => s.trim()).filter(Boolean);
+
+    const normScope =
+      scope === "pins" ? "watchlist"
+        : scope === "group" ? "groups"
+          : scope === "custom" ? "symbols"
+            : scope;
+
+    // Only treat explicit symbols as custom scope when scope is symbols or default fast (never let symbols shrink scope=all/loaded/watchlist/groups!)
+    if (normScope === "symbols" || (symbolsArr.length > 0 && normScope === "fast")) {
+      const targets = [];
+      const seen = new Set();
+      for (const s of symbolsArr) {
+        const res = this.market.resolveInstrument(s);
+        if (res && this._isScannableQuote(res) && !seen.has(res.id)) {
+          seen.add(res.id);
+          targets.push(res);
+        }
+      }
+      return { pool: targets, availableCount: targets.length, effectiveScope: "symbols" };
+    }
+
+    if (normScope === "watchlist") {
+      let ids = this.store?.getPins?.() || [];
+      if (watchlistGroup && this.store?.getWatchlistGroups) {
+        const grp = this.store.getWatchlistGroups().find((g) => g.id === watchlistGroup || g.name === watchlistGroup);
+        if (grp) ids = grp.items || grp.symbols || [];
+      }
+      const targets = [];
+      const seen = new Set();
+      for (const id of ids) {
+        const q = this.market.resolveInstrument(id);
+        if (q && this._isScannableQuote(q) && !seen.has(q.id)) {
+          seen.add(q.id);
+          targets.push(q);
+        }
+      }
+      return { pool: targets, availableCount: targets.length, effectiveScope: "watchlist" };
+    }
+
+    const snap = this.market.getSnapshot();
+    const byId = new Map();
+    const loadedScannable = [];
+    for (const q of snap.quotes || []) {
+      if (!this._isScannableQuote(q)) continue;
+      if (!byId.has(q.id)) {
+        byId.set(q.id, q);
+        loadedScannable.push(q);
+      }
+    }
+    if (this.market.allBinanceQuotes) {
+      for (const q of this.market.allBinanceQuotes.values()) {
+        if (this._isScannableQuote(q) && !byId.has(q.id)) byId.set(q.id, q);
+      }
+    }
+
+    const matchesGroups = (q) => {
+      if (!groupsArr.length) return true;
+      return groupsArr.includes(q.group) || (q.groups || []).some((g) => groupsArr.includes(g));
+    };
+
+    const allFiltered = Array.from(byId.values()).filter(matchesGroups);
+    const availableCount = allFiltered.length;
+
+    if (normScope === "all") {
+      return { pool: allFiltered, availableCount, effectiveScope: "all" };
+    }
+    if (normScope === "loaded") {
+      const loadedFiltered = loadedScannable.filter(matchesGroups);
+      return { pool: loadedFiltered, availableCount, effectiveScope: "loaded" };
+    }
+    if (normScope === "groups" && groupsArr.length > 0) {
+      return { pool: allFiltered, availableCount, effectiveScope: "groups" };
+    }
+
+    // Default "fast" mode: top 28 curated-first pool
+    const curatedFiltered = loadedScannable.filter(matchesGroups);
+    const basePool = curatedFiltered.length >= FAST_SCAN_LIMIT ? curatedFiltered : allFiltered;
+    return {
+      pool: basePool.slice(0, FAST_SCAN_LIMIT),
+      availableCount,
+      effectiveScope: "fast"
+    };
   }
 
   async runCycleScan({
     scenario = "baseline",
     range = "1y",
     interval = "1d",
+    scope = "fast",
     groups = [],
     symbols = [],
+    watchlistGroup = "",
     minScore = 0,
-    sort = "score"
+    sort = "score",
+    concurrency = 6,
+    signal = null,
+    onProgress = null,
+    recordHistory = false
   } = {}) {
+    const startedAtMs = this.clock();
     const safeScenario = MACRO_SCENARIOS[scenario] ? scenario : "baseline";
     const safeInterval = interval === "1w" || interval === "1wk" ? "1w" : "1d";
     const limitByRange = safeInterval === "1w"
@@ -516,35 +872,77 @@ export class AnalyticsEngine {
       : { "1y": 365, "2y": 730, "5y": 1825, "10y": 1825, max: 1825 };
     const limit = limitByRange[range] || limitByRange["1y"];
 
-    let targets = [];
-    if (symbols.length > 0) {
-      for (const s of symbols) {
-        const res = this.market.resolveInstrument(s);
-        if (res) targets.push(res);
-      }
-    } else {
-      const snap = this.market.getSnapshot();
-      targets = snap.quotes.filter((q) => {
-        if (!groups.length) return true;
-        return groups.includes(q.group) || (q.groups || []).some((g) => groups.includes(g));
-      });
-      // Limit to top 28 curated instruments for fast parallel scan
-      targets = targets.slice(0, 28);
-    }
+    const { pool: targets, availableCount, effectiveScope } = this._collectScanPool({
+      scope,
+      groups,
+      symbols,
+      watchlistGroup
+    });
 
     const rows = [];
-    const batchSize = 8;
-    for (let i = 0; i < targets.length; i += batchSize) {
-      const batch = targets.slice(i, i + batchSize);
-      const res = await Promise.all(
-        batch.map(async (q) => {
+    const skippedItems = [];
+    let completedCount = 0;
+    let succeededCount = 0;
+    let insufficientHistoryCount = 0;
+    let failedCount = 0;
+    let cancelled = false;
+    let nextIndex = 0;
+
+    const workerCount = Math.max(1, Math.min(Number(concurrency) || 6, 12, Math.max(1, targets.length)));
+
+    const reportProgress = () => {
+      onProgress?.({
+        total: targets.length,
+        availableCount,
+        completed: completedCount,
+        succeeded: succeededCount,
+        skipped: skippedItems.length,
+        insufficientHistory: insufficientHistoryCount,
+        failed: failedCount,
+        cancelled
+      });
+    };
+
+    const runWorker = async () => {
+      while (true) {
+        if (signal?.aborted) {
+          cancelled = true;
+          return;
+        }
+        const idx = nextIndex;
+        if (idx >= targets.length) return;
+        nextIndex += 1;
+
+        const q = targets[idx];
+        try {
           const bars = await this.market.fetchKlines(q.futuresSymbol || q.id, { interval: safeInterval, limit });
+          if (signal?.aborted) {
+            cancelled = true;
+            return;
+          }
+          if (!bars || bars.length === 0) {
+            skippedItems.push({ id: q.id, symbol: q.symbol, label: q.label, reason: "no_data", barsCount: 0 });
+            completedCount += 1;
+            reportProgress();
+            continue;
+          }
           const stats = computeBarStats(bars, safeInterval);
-          if (!stats) return null;
+          if (!stats) {
+            insufficientHistoryCount += 1;
+            skippedItems.push({
+              id: q.id,
+              symbol: q.symbol,
+              label: q.label,
+              reason: "insufficient_history",
+              barsCount: bars.length
+            });
+            completedCount += 1;
+            reportProgress();
+            continue;
+          }
+
           const macroScore = computeMacroScore(q.group, safeScenario);
-          // Valuation score: lower rangePosition & lower zScore => higher value attractiveness
           const valuationScore = Math.max(0, Math.min(100, Math.round(100 - stats.rangePosition * 0.7 - stats.zScore1y * 10)));
-          // Cycle momentum score: handle null aboveSma200 / ret3m cleanly for young instruments
           const mom3 = (stats.ret3m ?? stats.ret1m ?? 0) * 100;
           const smaAdj = stats.aboveSma200 == null ? 0 : (stats.aboveSma200 ? 12 : -10);
           const cycleScore = Math.max(0, Math.min(100, Math.round(50 + mom3 * 1.1 + smaAdj)));
@@ -561,8 +959,9 @@ export class AnalyticsEngine {
           else if (!stats.aboveSma200 && (stats.ret3m || 0) < -0.08) stage = "趋势下行";
 
           const insufficientHistory = !stats.coverage.sufficient1y || !stats.coverage.sufficientSma200;
+          if (insufficientHistory) insufficientHistoryCount += 1;
 
-          return {
+          rows.push({
             id: q.id,
             symbol: q.symbol,
             futuresSymbol: q.futuresSymbol,
@@ -578,38 +977,88 @@ export class AnalyticsEngine {
             stage,
             coverage: stats.coverage,
             insufficientHistory,
+            rangeWindowLabel: stats.rangeWindowLabel,
             rsi14: stats.rsi14,
             ret3mPct: stats.ret3m != null ? Number((stats.ret3m * 100).toFixed(1)) : null,
             ret12mPct: stats.ret12m != null ? Number((stats.ret12m * 100).toFixed(1)) : null,
             drawdownPct: Number((stats.currentDrawdown * 100).toFixed(1)),
             volatilityPct: Number((stats.annualVol * 100).toFixed(1)),
             rangePosition: stats.rangePosition,
-            zScore1y: stats.zScore1y,
+            zScore1y: stats.coverage.sufficient1y ? stats.zScore1y : null,
+            zScoreWindow: stats.zScore1y,
             thesis: (GROUP_MODELS[q.group] || GROUP_MODELS.stocks).thesis
-          };
-        })
-      );
-      for (const r of res) if (r) rows.push(r);
-    }
+          });
+          succeededCount += 1;
+        } catch (err) {
+          failedCount += 1;
+          skippedItems.push({
+            id: q.id,
+            symbol: q.symbol,
+            label: q.label,
+            reason: "fetch_failed",
+            error: err?.message || String(err),
+            barsCount: 0
+          });
+        }
+        completedCount += 1;
+        reportProgress();
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
     const filtered = rows.filter((r) => r.score >= Number(minScore || 0));
     const sortMap = {
-      score: (a, b) => b.score - a.score,
-      macro: (a, b) => b.macroScore - a.macroScore,
-      valuation: (a, b) => b.valuationScore - a.valuationScore,
-      cycle: (a, b) => b.cycleScore - a.cycleScore,
-      drawdown: (a, b) => b.drawdownPct - a.drawdownPct,
-      volatility: (a, b) => b.volatilityPct - a.volatilityPct
+      score: (a, b) => b.score - a.score || a.id.localeCompare(b.id),
+      macro: (a, b) => b.macroScore - a.macroScore || a.id.localeCompare(b.id),
+      valuation: (a, b) => b.valuationScore - a.valuationScore || a.id.localeCompare(b.id),
+      cycle: (a, b) => b.cycleScore - a.cycleScore || a.id.localeCompare(b.id),
+      drawdown: (a, b) => b.drawdownPct - a.drawdownPct || a.id.localeCompare(b.id),
+      volatility: (a, b) => b.volatilityPct - a.volatilityPct || a.id.localeCompare(b.id)
     };
     filtered.sort(sortMap[sort] || sortMap.score);
 
+    const finishedAtMs = this.clock();
+    const scopeLabel =
+      effectiveScope === "fast"
+        ? `快速扫描 · 主力 ${targets.length}/${availableCount}`
+        : effectiveScope === "all"
+          ? `全量可扫描池 · ${targets.length}/${availableCount}`
+          : effectiveScope === "loaded"
+            ? `已加载列表 · ${targets.length}/${availableCount}`
+            : effectiveScope === "watchlist"
+              ? `自选扫描 · ${targets.length}`
+              : effectiveScope === "groups"
+                ? `分组扫描 · ${targets.length}/${availableCount}`
+                : `自定义标的 · ${targets.length}`;
+
     const scenarioObj = MACRO_SCENARIOS[safeScenario];
-    return {
-      updatedAt: new Date().toISOString(),
+    const params = { scenario: safeScenario, range, interval: safeInterval, scope: effectiveScope, groups, symbols, watchlistGroup, minScore: Number(minScore || 0), sort };
+    const result = {
+      runId: crypto.randomUUID().slice(0, 10),
+      updatedAt: new Date(finishedAtMs).toISOString(),
       scenario: scenarioObj,
       range,
       interval: safeInterval,
+      params,
       count: filtered.length,
+      scanMeta: {
+        scope: effectiveScope,
+        scopeLabel,
+        availableCount,
+        requestedCount: targets.length,
+        completedCount,
+        succeededCount,
+        skippedCount: skippedItems.length,
+        insufficientHistoryCount,
+        failedCount,
+        filteredCount: filtered.length,
+        cancelled,
+        startedAt: new Date(startedAtMs).toISOString(),
+        finishedAt: new Date(finishedAtMs).toISOString(),
+        durationMs: Math.max(0, finishedAtMs - startedAtMs),
+        skippedItems
+      },
       summary: {
         avgScore: filtered.length ? Math.round(average(filtered.map((r) => r.score))) : 0,
         topPick: filtered[0] || null,
@@ -618,10 +1067,110 @@ export class AnalyticsEngine {
       },
       items: filtered
     };
+
+    if (recordHistory && !cancelled && this.store?.appendScanHistory) {
+      await this.store.appendScanHistory({
+        runId: result.runId,
+        timestamp: result.updatedAt,
+        params,
+        scanMeta: { ...result.scanMeta, skippedItems: result.scanMeta.skippedItems.slice(0, 50) },
+        summary: result.summary,
+        items: filtered.slice(0, 100).map((r) => ({
+          id: r.id,
+          symbol: r.symbol,
+          label: r.label,
+          score: r.score,
+          stage: r.stage,
+          valuationScore: r.valuationScore,
+          cycleScore: r.cycleScore,
+          insufficientHistory: r.insufficientHistory
+        }))
+      }).catch((err) => log.warn("Failed to persist scan history", { err }));
+    }
+
+    return result;
+  }
+
+  startCycleScanJob(params = {}) {
+    const jobId = crypto.randomUUID().slice(0, 10);
+    const controller = new AbortController();
+    const job = {
+      jobId,
+      status: "running",
+      params,
+      createdAt: new Date(this.clock()).toISOString(),
+      progress: { total: 0, availableCount: 0, completed: 0, succeeded: 0, skipped: 0, insufficientHistory: 0, failed: 0, cancelled: false },
+      result: null,
+      error: null,
+      controller
+    };
+    this.scanJobs.set(jobId, job);
+
+    // Prune older finished jobs to keep memory bounded
+    if (this.scanJobs.size > 20) {
+      for (const [id, j] of this.scanJobs.entries()) {
+        if (j.status !== "running") {
+          this.scanJobs.delete(id);
+          if (this.scanJobs.size <= 20) break;
+        }
+      }
+    }
+
+    this.runCycleScan({
+      ...params,
+      recordHistory: params.recordHistory !== false,
+      signal: controller.signal,
+      onProgress: (p) => {
+        job.progress = p;
+      }
+    })
+      .then((res) => {
+        job.result = { ...res, scenarios: Object.values(MACRO_SCENARIOS) };
+        job.status = res.scanMeta.cancelled ? "cancelled" : "completed";
+      })
+      .catch((err) => {
+        job.error = err?.message || String(err);
+        job.status = controller.signal.aborted ? "cancelled" : "failed";
+      });
+
+    return this.getCycleScanJob(jobId);
+  }
+
+  getCycleScanJob(jobId) {
+    const job = this.scanJobs.get(jobId);
+    if (!job) return null;
+    return {
+      jobId: job.jobId,
+      status: job.status,
+      createdAt: job.createdAt,
+      progress: { ...job.progress },
+      result: job.result,
+      error: job.error
+    };
+  }
+
+  cancelCycleScanJob(jobId) {
+    const job = this.scanJobs.get(jobId);
+    if (!job) return null;
+    if (job.status === "running") {
+      job.controller.abort();
+      job.status = "cancelled";
+      job.progress.cancelled = true;
+    }
+    return this.getCycleScanJob(jobId);
+  }
+
+  cancelAllScanJobs() {
+    for (const job of this.scanJobs.values()) {
+      if (job.status === "running") {
+        job.controller.abort();
+        job.status = "cancelled";
+      }
+    }
   }
 
   async runValueScan() {
-    if (this.valueCache.data && Date.now() - this.valueCache.ts < 5 * 60_000) {
+    if (this.valueCache.data && this.clock() - this.valueCache.ts < 5 * 60_000) {
       return this.valueCache.data;
     }
     const scan = await this.runCycleScan({ scenario: "baseline", range: "1y", interval: "1d", sort: "valuation" });
@@ -630,14 +1179,15 @@ export class AnalyticsEngine {
       .slice(0, 12)
       .map((r) => ({
         ...r,
-        tag: r.zScore1y <= -1 ? "深度低估区" : r.drawdownPct >= 20 ? "显著回撤机会" : "中枢偏低"
+        tag: (r.zScoreWindow ?? 0) <= -1 ? "深度低估区" : r.drawdownPct >= 20 ? "显著回撤机会" : "中枢偏低"
       }));
     const payload = {
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(this.clock()).toISOString(),
+      scanMeta: scan.scanMeta,
       count: candidates.length,
       items: candidates
     };
-    this.valueCache = { ts: Date.now(), data: payload };
+    this.valueCache = { ts: this.clock(), data: payload };
     return payload;
   }
 
@@ -681,133 +1231,281 @@ export class AnalyticsEngine {
       })
     );
     return {
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(this.clock()).toISOString(),
       pairs: results.filter(Boolean)
     };
   }
 
+  // ── Trading Signals (Read-Only View + Decoupled 4H Scheduler, A5) ──
+
+  _filterClosed4hBars(bars, nowMs) {
+    const currentBucketMs = Math.floor(nowMs / FOUR_HOURS_MS) * FOUR_HOURS_MS;
+    return (bars || []).filter((b) => {
+      if (!b || !Number.isFinite(b.time)) return false;
+      if (b.isClosed === false) return false;
+      if (Number.isFinite(b.closeTime)) return b.closeTime <= nowMs;
+      return b.time < currentBucketMs;
+    });
+  }
+
+  _computeSignalFromBars(u, q, bars, { nowMs, useClosedOnly = false } = {}) {
+    const targetBars = useClosedOnly ? this._filterClosed4hBars(bars, nowMs) : bars;
+    if (!targetBars || targetBars.length < 5) return null;
+    const stats = computeBarStats(targetBars, "4h");
+    if (!stats) return null;
+
+    const latestBar = targetBars[targetBars.length - 1];
+    const refPrice = useClosedOnly ? latestBar.close : (q.price || latestBar.close);
+    if (!Number.isFinite(refPrice) || refPrice <= 0) return null;
+
+    let score = 0;
+    const reasons = [];
+    if (stats.sma20 && refPrice > stats.sma20) { score += 1; reasons.push("价格站上 4H MA20"); }
+    else if (stats.sma20) { score -= 1; reasons.push("价格位于 4H MA20 下方"); }
+
+    if (stats.sma50 && stats.sma20 && stats.sma20 > stats.sma50) { score += 1; reasons.push("短期均线多头排列"); }
+    else if (stats.sma50 && stats.sma20) { score -= 1; reasons.push("短期均线空头排列"); }
+
+    if (stats.macdHist != null) {
+      if (stats.macdHist > 0) { score += 1; reasons.push("MACD 动能柱转正"); }
+      else { score -= 1; reasons.push("MACD 动能柱偏空"); }
+    }
+    if (stats.rsi14 != null) {
+      if (stats.rsi14 < 34) { score += 1; reasons.push(`RSI(${stats.rsi14}) 处于超卖修复区`); }
+      else if (stats.rsi14 > 70) { score -= 1; reasons.push(`RSI(${stats.rsi14}) 偏热警惕回吐`); }
+    }
+    if (q.fundingRate != null) {
+      if (q.fundingRate > 0.0005) reasons.push(`资金费率偏高 (${(q.fundingRate * 100).toFixed(4)}%)`);
+      else if (q.fundingRate < -0.0002) { score += 0.5; reasons.push(`负资金费率 (${(q.fundingRate * 100).toFixed(4)}%) 具轧空张力`); }
+    }
+
+    const direction = score >= 1.5 ? "long" : score <= -1.5 ? "short" : "neutral";
+    const strength = Math.min(92, Math.max(40, Math.round(52 + Math.abs(score) * 11)));
+    const atrVal = stats.atr14 || refPrice * 0.02;
+    const prec = q.precision ?? 2;
+    const entry = Number(refPrice.toFixed(prec));
+    const rawSl = direction === "long" ? entry - atrVal * 1.5 : direction === "short" ? entry + atrVal * 1.5 : null;
+    const rawTp = direction === "long" ? entry + atrVal * 2.6 : direction === "short" ? entry - atrVal * 2.6 : null;
+    const stopLoss = rawSl != null ? Number(rawSl.toFixed(prec)) : null;
+    const takeProfit = rawTp != null ? Number(rawTp.toFixed(prec)) : null;
+    const risk = stopLoss != null ? Math.abs(entry - stopLoss) : 0;
+    const reward = takeProfit != null ? Math.abs(takeProfit - entry) : 0;
+    const riskReward = risk > 0 && reward > 0 ? `1 : ${(reward / risk).toFixed(2)}` : "--";
+    const barTime = latestBar.time;
+    const currentBucketMs = Math.floor(nowMs / FOUR_HOURS_MS) * FOUR_HOURS_MS;
+    const barIsClosed = latestBar.isClosed !== undefined
+      ? Boolean(latestBar.isClosed)
+      : (Number.isFinite(latestBar.closeTime) ? latestBar.closeTime <= nowMs : barTime < currentBucketMs);
+
+    // Determine live invalidation status relative to current market price
+    let invalidated = false;
+    let invalidationReason = null;
+    if (q.price != null && stopLoss != null) {
+      if (direction === "long" && q.price <= stopLoss) {
+        invalidated = true;
+        invalidationReason = `现价 (${q.price}) 已跌破止损参考位 (${stopLoss})`;
+      } else if (direction === "short" && q.price >= stopLoss) {
+        invalidated = true;
+        invalidationReason = `现价 (${q.price}) 已升破止损参考位 (${stopLoss})`;
+      }
+    }
+
+    const prevEntry = this.signalJournal?.getPreviousEntry?.(q.id, barTime) || null;
+    const changeFromPrev = prevEntry
+      ? {
+          prevDirection: prevEntry.direction,
+          prevStrength: prevEntry.strength,
+          prevBarTime: prevEntry.barTime,
+          directionChanged: prevEntry.direction !== direction,
+          strengthDelta: strength - (prevEntry.strength || 0)
+        }
+      : null;
+
+    return {
+      id: `sig-${q.id}`,
+      instrumentId: q.id,
+      symbol: q.symbol,
+      futuresSymbol: q.futuresSymbol,
+      label: q.label,
+      market: u.market,
+      timeframe: "4H",
+      barTime,
+      barIsClosed,
+      generatedAt: new Date(nowMs).toISOString(),
+      validUntil: new Date(barTime + DEFAULT_HORIZON_BARS * FOUR_HOURS_MS).toISOString(),
+      direction,
+      strength,
+      price: q.price,
+      changePercent: q.changePercent,
+      fundingRate: q.fundingRate,
+      rsi14: stats.rsi14,
+      entry,
+      stopLoss,
+      takeProfit,
+      riskReward,
+      invalidated,
+      invalidationReason,
+      changeFromPrev,
+      reasons,
+      updatedAt: new Date(nowMs).toISOString()
+    };
+  }
+
+  getSignalSchedulerStatus() {
+    return { ...this._signalSchedulerMeta, running: this._signalSchedulerRunning };
+  }
+
   /**
-   * Pluggable baseline Trading Signals (kept clean & modular for later strategy refinement).
+   * Scheduled 4H Signal Cycle — the ONLY path that writes/evaluates SignalJournal.
+   * Uses strictly closed 4H bars and idempotent `${id}:${barTime}` keys.
    */
-  async buildTradingSignals(force = false) {
-    if (!force && this.signalCache.data && Date.now() - this.signalCache.ts < 90_000) {
+  async runScheduledSignalCycle({ now = this.clock() } = {}) {
+    if (this._signalCyclePromise) return this._signalCyclePromise;
+    this._signalCyclePromise = (async () => {
+      const nowMs = Number(now) || Date.now();
+      const bucketTime = Math.floor(nowMs / FOUR_HOURS_MS) * FOUR_HOURS_MS;
+      const closedSignals = [];
+      const barsBySymbol = new Map();
+
+      try {
+        await Promise.all(
+          SIGNAL_UNIVERSE.map(async (u) => {
+            const q = this.market.resolveInstrument(u.id);
+            if (!q?.futuresSymbol) return;
+            const bars = await this.market.fetchKlines(q.futuresSymbol, { interval: "4h", limit: 500 });
+            if (!bars || !bars.length) return;
+            const closedBars = this._filterClosed4hBars(bars, nowMs);
+            if (!closedBars.length) return;
+            barsBySymbol.set(q.futuresSymbol, closedBars);
+            barsBySymbol.set(q.id, closedBars);
+            const sig = this._computeSignalFromBars(u, q, closedBars, { nowMs, useClosedOnly: true });
+            if (sig) closedSignals.push(sig);
+          })
+        );
+
+        let recorded = [];
+        let evaluatedCount = 0;
+        if (this.signalJournal) {
+          recorded = await this.signalJournal.recordSignals(closedSignals, { nowMs });
+          evaluatedCount = await this.signalJournal.evaluateWithBarsMap(barsBySymbol, { nowMs });
+        }
+
+        const nextBucketMs = bucketTime + FOUR_HOURS_MS;
+        this._signalSchedulerMeta = {
+          running: this._signalSchedulerRunning,
+          lastRunAt: new Date(nowMs).toISOString(),
+          lastBucketTime: bucketTime,
+          lastRecordedCount: recorded.length,
+          lastEvaluatedCount: evaluatedCount,
+          lastError: null,
+          nextRunAt: new Date(nextBucketMs).toISOString()
+        };
+        // Invalidate read cache so UI sees fresh journal stats
+        this.signalCache = { ts: 0, data: null };
+        return {
+          bucketTime,
+          recordedCount: recorded.length,
+          evaluatedCount,
+          signalsConsidered: closedSignals.length
+        };
+      } catch (err) {
+        this._signalSchedulerMeta = {
+          ...this._signalSchedulerMeta,
+          running: this._signalSchedulerRunning,
+          lastError: err?.message || String(err)
+        };
+        log.warn("Scheduled 4H signal cycle failed", { err });
+        throw err;
+      } finally {
+        this._signalCyclePromise = null;
+      }
+    })();
+    return this._signalCyclePromise;
+  }
+
+  startSignalScheduler({ checkIntervalMs = 5 * 60_000, runImmediate = true } = {}) {
+    if (this._signalSchedulerRunning) return;
+    this._signalSchedulerRunning = true;
+    this._signalSchedulerMeta.running = true;
+
+    const scheduleTick = () => {
+      if (!this._signalSchedulerRunning) return;
+      const nowMs = this.clock();
+      const currentBucket = Math.floor(nowMs / FOUR_HOURS_MS) * FOUR_HOURS_MS;
+      // Trigger on first run, new 4H bucket, or after OS sleep/wake across bucket boundary
+      if (this._signalSchedulerMeta.lastBucketTime !== currentBucket) {
+        this.runScheduledSignalCycle({ now: nowMs }).catch(() => {});
+      }
+    };
+
+    if (runImmediate) {
+      // Wait briefly if market hasn't hydrated yet; if hydrated, run catch-up immediately
+      if (this.market?.quotesById?.size > 0) {
+        scheduleTick();
+      }
+    }
+
+    this._signalTimer = setInterval(scheduleTick, Math.max(1_000, checkIntervalMs));
+    this._signalTimer.unref?.();
+    const nextBucketMs = (Math.floor(this.clock() / FOUR_HOURS_MS) + 1) * FOUR_HOURS_MS;
+    this._signalSchedulerMeta.nextRunAt = new Date(nextBucketMs).toISOString();
+  }
+
+  stopSignalScheduler() {
+    this._signalSchedulerRunning = false;
+    this._signalSchedulerMeta.running = false;
+    if (this._signalTimer) {
+      clearInterval(this._signalTimer);
+      this._signalTimer = null;
+    }
+  }
+
+  /**
+   * STRICTLY READ-ONLY view of Trading Signals (A5.1).
+   * Viewing or refreshing NEVER appends to or mutates SignalJournal.
+   */
+  async buildTradingSignals(force = false, { now = this.clock() } = {}) {
+    if (!force && this.signalCache.data && now - this.signalCache.ts < 90_000) {
       return this.signalCache.data;
     }
-    const universe = [
-      { id: "bitcoin", market: "crypto" },
-      { id: "ethereum", market: "crypto" },
-      { id: "solana", market: "crypto" },
-      { id: "binancecoin", market: "crypto" },
-      { id: "ripple", market: "crypto" },
-      { id: "dogecoin", market: "crypto" },
-      { id: "nvda", market: "stocks" },
-      { id: "tsla", market: "stocks" },
-      { id: "aapl", market: "stocks" },
-      { id: "msft", market: "stocks" },
-      { id: "spx", market: "stocks" },
-      { id: "ndq", market: "stocks" },
-      { id: "tencent", market: "stocks" },
-      { id: "openai", market: "stocks" },
-      { id: "xauusd", market: "metals-energy" },
-      { id: "xagusd", market: "metals-energy" },
-      { id: "cl-f", market: "metals-energy" },
-      { id: "bz-f", market: "metals-energy" },
-      { id: "ng-f", market: "metals-energy" },
-      { id: "copper", market: "metals-energy" }
-    ];
 
     const signals = [];
-    const barsBySymbol = new Map();
     const results = await Promise.all(
-      universe.map(async (u) => {
+      SIGNAL_UNIVERSE.map(async (u) => {
         const q = this.market.resolveInstrument(u.id);
         if (!q?.futuresSymbol || !q.price) return null;
         const bars = await this.market.fetchKlines(q.futuresSymbol, { interval: "4h", limit: 500 });
-        if (bars && bars.length) {
-          barsBySymbol.set(q.futuresSymbol, bars);
-          barsBySymbol.set(q.id, bars);
+        const closedBars = this._filterClosed4hBars(bars, now);
+        const evalBars = closedBars.length >= 5 ? closedBars : bars;
+        const sig = this._computeSignalFromBars(u, q, evalBars, { nowMs: now, useClosedOnly: false });
+        if (!sig) return null;
+        if (this.signalJournal) {
+          sig.trackRecord = this.signalJournal.getInstrumentStats(sig.instrumentId);
         }
-        const stats = computeBarStats(bars, "4h");
-        if (!stats) return null;
-
-        let score = 0;
-        const reasons = [];
-        if (stats.sma20 && q.price > stats.sma20) { score += 1; reasons.push("价格站上 4H MA20"); }
-        else if (stats.sma20) { score -= 1; reasons.push("价格位于 4H MA20 下方"); }
-
-        if (stats.sma50 && stats.sma20 && stats.sma20 > stats.sma50) { score += 1; reasons.push("短期均线多头排列"); }
-        else if (stats.sma50 && stats.sma20) { score -= 1; reasons.push("短期均线空头排列"); }
-
-        if (stats.macdHist != null) {
-          if (stats.macdHist > 0) { score += 1; reasons.push("MACD 动能柱转正"); }
-          else { score -= 1; reasons.push("MACD 动能柱偏空"); }
-        }
-        if (stats.rsi14 != null) {
-          if (stats.rsi14 < 34) { score += 1; reasons.push(`RSI(${stats.rsi14}) 处于超卖修复区`); }
-          else if (stats.rsi14 > 70) { score -= 1; reasons.push(`RSI(${stats.rsi14}) 偏热警惕回吐`); }
-        }
-        if (q.fundingRate != null) {
-          if (q.fundingRate > 0.0005) reasons.push(`资金费率偏高 (${(q.fundingRate * 100).toFixed(4)}%)`);
-          else if (q.fundingRate < -0.0002) { score += 0.5; reasons.push(`负资金费率 (${(q.fundingRate * 100).toFixed(4)}%) 具轧空张力`); }
-        }
-
-        const direction = score >= 1.5 ? "long" : score <= -1.5 ? "short" : "neutral";
-        const strength = Math.min(92, Math.max(40, Math.round(52 + Math.abs(score) * 11)));
-        const atrVal = stats.atr14 || q.price * 0.02;
-        const prec = q.precision ?? 2;
-        const entry = Number(q.price.toFixed(prec));
-        const rawSl = direction === "long" ? entry - atrVal * 1.5 : direction === "short" ? entry + atrVal * 1.5 : null;
-        const rawTp = direction === "long" ? entry + atrVal * 2.6 : direction === "short" ? entry - atrVal * 2.6 : null;
-        const stopLoss = rawSl != null ? Number(rawSl.toFixed(prec)) : null;
-        const takeProfit = rawTp != null ? Number(rawTp.toFixed(prec)) : null;
-        const risk = stopLoss != null ? Math.abs(entry - stopLoss) : 0;
-        const reward = takeProfit != null ? Math.abs(takeProfit - entry) : 0;
-        const riskReward = risk > 0 && reward > 0 ? `1 : ${(reward / risk).toFixed(2)}` : "--";
-        const barTime = bars[bars.length - 1]?.time ?? null;
-
-        return {
-          id: `sig-${q.id}`,
-          instrumentId: q.id,
-          symbol: q.symbol,
-          futuresSymbol: q.futuresSymbol,
-          label: q.label,
-          market: u.market,
-          timeframe: "4H",
-          barTime,
-          direction,
-          strength,
-          price: q.price,
-          changePercent: q.changePercent,
-          fundingRate: q.fundingRate,
-          rsi14: stats.rsi14,
-          entry,
-          stopLoss,
-          takeProfit,
-          riskReward,
-          reasons,
-          updatedAt: new Date().toISOString()
-        };
+        return sig;
       })
     );
 
     for (const r of results) if (r) signals.push(r);
 
-    if (this.signalJournal) {
-      await this.signalJournal.recordSignals(signals);
-      await this.signalJournal.evaluateWithBarsMap(barsBySymbol);
-      for (const sig of signals) {
-        sig.trackRecord = this.signalJournal.getInstrumentStats(sig.instrumentId);
-      }
-    }
-
     const payload = {
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(now).toISOString(),
       mode: "builtin-baseline",
-      note: "基于币安永续 4H K线与资金费率的基线引擎（已接入信号日志与 4H 实盘结果追踪）",
+      readOnlyView: true,
+      note: "基于币安永续 4H 已收盘 K 线与资金费率的基线引擎（由后台 4H 调度器独立记录与评估，查看页面不写入日志）",
+      scheduler: this.getSignalSchedulerStatus(),
+      evaluationRules: {
+        timeframe: "4H",
+        horizonBars: DEFAULT_HORIZON_BARS,
+        tieBreaker: "sl_first",
+        winDefinition: "tp_or_positive_expiry",
+        winFormula: "(tpWins + expiredWins) / closed",
+        denominator: "closed"
+      },
       journalSummary: this.signalJournal ? this.signalJournal.getSummary() : null,
       signals
     };
-    this.signalCache = { ts: Date.now(), data: payload };
+    this.signalCache = { ts: now, data: payload };
     return payload;
   }
 
@@ -834,7 +1532,7 @@ export class AnalyticsEngine {
         ? (stats?.ret1m || 0) > 0.05 ? "短周期偏强（历史不足）" : (stats?.ret1m || 0) < -0.05 ? "短周期偏弱（历史不足）" : "新上市观察（历史不足）"
         : stats.aboveSma200
           ? (stats.ret1m || 0) >= 0 ? "多头趋势延续" : "长牛短调"
-          : (stats?.ret1m || 0) > 0.05 ? "弱势反弹修复" : "空头结构承压";
+          : (stats.ret1m || 0) > 0.05 ? "弱势反弹修复" : "空头结构承压";
 
     const fundingNote =
       q.fundingRate == null
@@ -859,7 +1557,7 @@ export class AnalyticsEngine {
 
     const catalysts = [];
     if (stats?.aboveSma200) catalysts.push("价格稳居长期均线（MA200）上方，趋势资金结构健康");
-    if (stats?.rangePosition < 30) catalysts.push(`当前处于 1 年区间 ${stats.rangePosition}% 分位，具备左侧赔率优势`);
+    if (stats?.rangePosition < 30) catalysts.push(`当前处于${stats.coverage?.sufficient1y ? " 1 年" : "近期"}区间 ${stats.rangePosition}% 分位，具备左侧赔率优势`);
     if (div.signals.some((s) => s.type === "bullish")) catalysts.push("技术面出现底背离，下跌动能衰减");
     if (q.fundingRate != null && q.fundingRate < 0) catalysts.push("负资金费率表明空头拥挤，利好向上挤压");
     if (news.length > 0) catalysts.push(`近期关联资讯活跃（${news[0].title.slice(0, 32)}…）`);
@@ -870,7 +1568,7 @@ export class AnalyticsEngine {
       symbol: q.symbol,
       futuresSymbol: q.futuresSymbol,
       label: q.label,
-      generatedAt: new Date().toISOString(),
+      generatedAt: new Date(this.clock()).toISOString(),
       engine: "Yxdkp Local Quant Engine",
       verdict: trendBias,
       summary: `${q.label} (${q.futuresSymbol || q.symbol}) 当前报价 ${p}（24h ${
@@ -881,7 +1579,7 @@ export class AnalyticsEngine {
       metrics: [
         { label: "趋势结构", value: trendBias },
         { label: "日线 RSI(14)", value: stats?.rsi14 ?? "--" },
-        { label: "1年区间分位", value: stats ? `${stats.rangePosition}%` : "--" },
+        { label: stats?.coverage?.sufficient1y ? "1年区间分位" : "近期区间分位", value: stats ? `${stats.rangePosition}%` : "--" },
         { label: "年化波动率", value: stats ? `${(stats.annualVol * 100).toFixed(1)}%` : "--" },
         { label: "资金费率(年化)", value: q.fundingRateAnnualized != null ? `${q.fundingRateAnnualized}%` : "--" },
         { label: "持仓量 (OI)", value: oi?.openInterestUsd ? `$${(oi.openInterestUsd / 1e6).toFixed(1)}M` : "--" }
@@ -909,7 +1607,6 @@ export class AnalyticsEngine {
     const flat = quotes.length - up - down;
     const breadthPct = quotes.length ? Math.round((up / quotes.length) * 100) : 50;
 
-    // Risk Radar dimensions (0-100)
     const uvxy = this.market.resolveInstrument("uvxy");
     const gold = this.market.resolveInstrument("xauusd");
     const oil = this.market.resolveInstrument("cl-f");
@@ -936,7 +1633,6 @@ export class AnalyticsEngine {
       regime = { code: "INFLATION", label: "再通胀交易", tone: "warn", detail: "能源与贵金属领涨，关注通胀与实际利率再定价" };
     }
 
-    // Group averages for sector rotation & heatmap
     const groupStats = {};
     for (const q of quotes) {
       if (!Number.isFinite(q.changePercent)) continue;
@@ -955,10 +1651,8 @@ export class AnalyticsEngine {
       }))
       .sort((a, b) => b.avgChangePct - a.avgChangePct);
 
-    // Hotspot topic
     const topGroup = Object.entries(news.groupCounts || {}).sort((a, b) => b[1] - a[1])[0];
 
-    // Smart briefing bullets
     const topGainer = [...quotes].filter((q) => Number.isFinite(q.changePercent)).sort((a, b) => b.changePercent - a.changePercent)[0];
     const topLoser = [...quotes].filter((q) => Number.isFinite(q.changePercent)).sort((a, b) => a.changePercent - b.changePercent)[0];
     const extremeFunding = snap.fundingExtremes?.highest?.[0];
@@ -970,7 +1664,6 @@ export class AnalyticsEngine {
       news.breaking[0] ? `核心快讯：「${news.breaking[0].title}」（${news.breaking[0].sourceName}）。` : "当前无重大突发快讯。"
     ];
 
-    // Macro dashboard indicators (Binance TradFi Perp + Free FX)
     const macroCards = [
       { id: "spx", title: "美股大盘 (SPY)", quote: spy },
       { id: "uvxy", title: "波动率恐慌 (UVXY)", quote: uvxy },
@@ -986,11 +1679,13 @@ export class AnalyticsEngine {
       price: c.quote?.price ?? null,
       changePercent: c.quote?.changePercent ?? null,
       fundingRateAnnualized: c.quote?.fundingRateAnnualized ?? null,
-      source: c.quote?.source || "--"
+      source: c.quote?.source || "--",
+      asOf: c.quote?.asOf || null,
+      status: c.quote?.status || "offline"
     }));
 
     return {
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(this.clock()).toISOString(),
       breadth: { up, down, flat, total: quotes.length, breadthPct },
       hotspot: { group: topGroup?.[0] || "geo", count: topGroup?.[1] || 0 },
       regime,
@@ -1011,7 +1706,7 @@ export class AnalyticsEngine {
     };
   }
 
-  buildEconomicCalendar(nowInput = new Date(), { symbolOrId = "bitcoin" } = {}) {
+  buildEconomicCalendar(nowInput = new Date(this.clock()), { symbolOrId = "bitcoin" } = {}) {
     const now = nowInput instanceof Date ? nowInput : new Date(nowInput);
     const nowMs = now.getTime();
     const utcHour = now.getUTCHours();
@@ -1028,7 +1723,6 @@ export class AnalyticsEngine {
       return dt.toISOString().slice(0, 10);
     };
 
-    // Use real instrument nextFundingTime (never blindly assume 8h settlement)
     const refQuote =
       this.market?.resolveExact?.(symbolOrId) ||
       this.market?.quotesById?.get("bitcoin") ||
