@@ -92,8 +92,9 @@ export function mapCalendarEvents(
 }
 
 export class EconomicCalendarFeed {
-  constructor({ healthTracker } = {}) {
+  constructor({ healthTracker, fetchImpl } = {}) {
     this.health = healthTracker;
+    this.fetchImpl = fetchImpl;
     this.breaker = new CircuitBreaker({ threshold: 3, cooldownMs: 5 * 60_000 });
     this.sf = new SingleFlight();
     this.events = [];
@@ -119,7 +120,7 @@ export class EconomicCalendarFeed {
     return this.sf.run("calendarRefresh", async () => {
       const t0 = Date.now();
       try {
-        const raw = await fetchJson(FEED_URL, { timeoutMs: 8_000 });
+        const raw = await fetchJson(FEED_URL, { timeoutMs: 8_000, fetchImpl: this.fetchImpl });
         const mapped = mapCalendarEvents(raw);
         if (mapped.length > 0) {
           this.events = mapped;
