@@ -1,6 +1,6 @@
 {
   "name": "yxdkp-terminal",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "description": "Yxdkp Terminal — desktop workstation for Binance perpetual futures, market news and research",
   "private": true,
   "type": "module",
@@ -13,6 +13,7 @@
     "start": "node server.mjs",
     "dev": "node --watch server.mjs",
     "app": "electron .",
+    "test": "node --test tests/backend/*.test.mjs",
     "dist:mac": "electron-builder --mac",
     "dist:win": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --win",
     "dist": "npm run dist:mac && npm run dist:win"
@@ -62,7 +63,10 @@
       "target": [
         {
           "target": "dmg",
-          "arch": ["arm64", "x64"]
+          "arch": [
+            "arm64",
+            "x64"
+          ]
         }
       ]
     },
@@ -76,7 +80,9 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },

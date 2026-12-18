@@ -12,9 +12,7 @@ import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gzipSync, constants as zlibConstants } from "node:zlib";
 
 import { SECURITY_HEADERS, SourceHealthTracker, sendJson, validateRequestSecurity } from "./src/utils/http.mjs";
-import { createLogger } from "./src/utils/logger.mjs";
-
-const log = createLogger("server");
+import { createLogger, setFaultLogPath } from "./src/utils/logger.mjs";
 import { LocalStore } from "./src/storage/store.mjs";
 import { BinanceMarketEngine } from "./src/binance/client.mjs";
 import { NEWS_SOURCES, NewsAggregator, PUBLIC_NEWS_SOURCES } from "./src/news/aggregator.mjs";
@@ -24,6 +22,7 @@ import { SignalJournal } from "./src/analytics/journal.mjs";
 import { AlertEngine } from "./src/alerts/engine.mjs";
 import { createApiRouter } from "./src/routes/api.mjs";
 
+const log = createLogger("server");
 const __dirname = resolve(fileURLToPath(import.meta.url), "..");
 const PUBLIC_DIR = resolve(__dirname, "public");
 const VENDOR_DIR = resolve(PUBLIC_DIR, "vendor");
@@ -50,20 +49,23 @@ export async function createServer({
   dataDir = resolve(__dirname, process.env.YXDKP_DATA_DIR || "data"),
   autoPoll = true,
   fetchImpl,
-  webSocketFactory
+  webSocketFactory,
+  notifyImpl,
+  clock = () => Date.now()
 } = {}) {
-  const startedAt = Date.now();
+  const startedAt = clock();
+  setFaultLogPath(resolve(dataDir, "fault-log.jsonl"));
+
   const health = new SourceHealthTracker();
   const store = new LocalStore(dataDir);
   await store.init();
 
   const market = new BinanceMarketEngine({
     healthTracker: health,
+    clock,
     ...(fetchImpl ? { fetchImpl } : {}),
     ...(webSocketFactory ? { webSocketFactory } : {})
   });
-  // The desktop client merges the private workstation with the public news expansion:
-  // every official feed plus Google News index queries, translated to Chinese locally.
   const clientNewsSources = [
     ...NEWS_SOURCES,
     ...PUBLIC_NEWS_SOURCES.filter((source) => !NEWS_SOURCES.some((existing) => existing.id === source.id))
@@ -71,6 +73,7 @@ export async function createServer({
   const news = new NewsAggregator({
     store,
     healthTracker: health,
+    clock,
     ...(fetchImpl ? { fetchImpl } : {}),
     sources: clientNewsSources,
     translate: true,
@@ -80,22 +83,47 @@ export async function createServer({
   });
   await news.init();
 
-  const calendar = new EconomicCalendarFeed({ healthTracker: health });
+  const calendar = new EconomicCalendarFeed({
+    healthTracker: health,
+    ...(fetchImpl ? { fetchImpl } : {})
+  });
   const signalJournal = new SignalJournal(dataDir);
   await signalJournal.init();
-  const analytics = new AnalyticsEngine({ marketEngine: market, newsAggregator: news, calendarFeed: calendar, signalJournal });
-  const alertEngine = new AlertEngine({ market, store });
+  const analytics = new AnalyticsEngine({
+    marketEngine: market,
+    newsAggregator: news,
+    calendarFeed: calendar,
+    signalJournal,
+    store,
+    clock
+  });
+  const alertEngine = new AlertEngine({
+    market,
+    store,
+    clock,
+    ...(notifyImpl ? { notifyImpl } : {})
+  });
   alertEngine.start();
-  const api = createApiRouter({ market, news, analytics, store, health, alertEngine, startedAt, version: APP_VERSION });
+  const api = createApiRouter({
+    market,
+    news,
+    analytics,
+    store,
+    health,
+    alertEngine,
+    signalJournal,
+    startedAt,
+    version: APP_VERSION
+  });
 
   if (autoPoll) {
     market.startPolling(2_500);
-    // Warm up news in background and refresh every 3 minutes
     news.refresh().catch((err) => log.warn("Initial news refresh failed", { err }));
     const newsTimer = setInterval(() => news.refresh().catch((err) => log.warn("Periodic news refresh failed", { err })), 3 * 60_000);
     newsTimer.unref?.();
     market.once("stop-all", () => clearInterval(newsTimer));
     calendar.startPolling(30 * 60_000);
+    analytics.startSignalScheduler({ checkIntervalMs: 5 * 60_000, runImmediate: false });
   }
 
   const staticCache = new Map();
@@ -173,12 +201,10 @@ export async function createServer({
       return api.handle(req, res, reqUrl);
     }
 
-    // Static asset serving (strictly confined to PUBLIC_DIR)
     let relPath;
     try {
       relPath = decodeURIComponent(reqUrl.pathname);
     } catch {
-      // Malformed percent-encoding must never take the whole process down
       res.writeHead(400, { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" });
       return res.end("Bad Request");
     }
@@ -234,10 +260,14 @@ export async function createServer({
     market,
     news,
     analytics,
+    signalJournal,
     calendar,
     store,
     health,
     alertEngine,
+    setBackgroundMode(isBackground) {
+      market.setBackgroundMode(Boolean(isBackground));
+    },
     listen() {
       return new Promise((resolveListen) => {
         server.listen(port, host, () => {
@@ -250,10 +280,14 @@ export async function createServer({
       if (closingPromise) return closingPromise;
       closingPromise = (async () => {
         alertEngine.stop();
+        analytics.stopSignalScheduler();
+        analytics.cancelAllScanJobs();
         market.stopPolling();
         market.emit("stop-all");
         calendar.stopPolling();
         await news.flushTranslations().catch((err) => log.warn("Translation flush during close failed", { err }));
+        await signalJournal.flush().catch((err) => log.warn("Signal journal flush during close failed", { err }));
+        await store.flushAll().catch((err) => log.warn("Store flush during close failed", { err }));
         api.close();
 
         const serverClose = new Promise((resolveClose) => {
@@ -279,7 +313,6 @@ export async function createServer({
   };
 }
 
-// Run directly when invoked as main script
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   let shuttingDown = false;
