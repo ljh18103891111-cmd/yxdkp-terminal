@@ -1,14 +1,19 @@
 /**
  * TradingView-Grade Interactive Chart powered by TradingView Lightweight Charts™ v5.3.0
- * Features:
- * - Native 60fps drag panning, cursor-anchored wheel zoom, draggable Y-price & X-time axes
- * - Candles, volume and EMA 20/50, with optional Bollinger bands and RSI sub-pane
- * - Real-time last-candle ticking WITHOUT resetting zoom/scroll position
- * - Interactive drawing tools: Horizontal S/R lines, 2-point Trendlines, Measure Ruler
- * - Automatic alert price lines + Fullscreen expand + Dynamic theme switching
+ *
+ * Upgrades (B2, B5, B7.1):
+ * - Unified high-precision price formatting (supports tiny prices like 0.00000011 / 0.00000012).
+ * - Live cumulative bar volume updates even when price is unchanged.
+ * - FX daily-only mode: disables intraday rolling & marks daily reference cadence cleanly.
+ * - Unified display timezone (local / UTC) across time axis & floating HUD while preserving raw daily dates.
+ * - Independent alert price line updates (skips +% / -% rules) without full chart reload.
+ * - C6 drawings persistence callbacks with per-symbol:interval keying & safe clean disposal.
+ * - Multi-chart manager (1 / 2 / 4 panes) with optional symbol, time-range, and crosshair sync.
  */
 
 import { loadChartDrawings, saveChartDrawings } from "./utils.js";
+import { doesKlineMatchTarget } from "./api.js";
+import { chartPriceFormat, fmtPrice, formatTimestamp } from "./format.js";
 
 const INTERVAL_MS_MAP = Object.freeze({
   "1m": 60_000,
@@ -29,10 +34,28 @@ export function intervalToMs(interval) {
   return INTERVAL_MS_MAP[String(interval || "1d").toLowerCase()] || 24 * 60 * 60_000;
 }
 
+export function isDailyOrHigherInterval(interval) {
+  const iv = String(interval || "").toLowerCase();
+  return iv === "1d" || iv === "1w";
+}
+
+/**
+ * Determines whether a history/quote pair is daily-only (e.g. FX fallback).
+ */
+export function resolveSupportedIntervals(historyOrQuote) {
+  const explicit = historyOrQuote?.supportedIntervals || historyOrQuote?.quote?.supportedIntervals;
+  if (Array.isArray(explicit) && explicit.length > 0) {
+    return explicit.map((s) => String(s).toLowerCase());
+  }
+  const sourceKind = historyOrQuote?.quote?.sourceKind || historyOrQuote?.sourceKind;
+  const contractType = historyOrQuote?.quote?.contractType || historyOrQuote?.contractType;
+  if (sourceKind === "fx-fallback" || sourceKind === "fx-free" || contractType === "FX_FALLBACK") return ["1d"];
+  return ["1m", "5m", "15m", "1h", "4h", "1d", "1w"];
+}
+
 /**
  * Computes a drift-free visible logical range when refreshing sliding-window bars.
- * - If user is viewing the live right edge, preserves exact zoom span and right margin
- *   relative to the newest bar (preventing leftward drift and runaway empty right space).
+ * - If user is viewing the live right edge, preserves exact zoom span and right margin.
  * - If user panned back into history, anchors by bar timestamp so historical candles stay still.
  */
 export function computePreservedLogicalRange({ savedRange, oldBars, newBars, defaultRightOffset = 6 }) {
@@ -44,7 +67,7 @@ export function computePreservedLogicalRange({ savedRange, oldBars, newBars, def
   }
 
   const oldLen = Array.isArray(oldBars) ? oldBars.length : 0;
-  const span = Math.max(5, savedRange.to - savedRange.from);
+  const span = Math.max(1, savedRange.to - savedRange.from);
   if (oldLen === 0) {
     const to = newLen - 1 + defaultRightOffset;
     return { from: to - span, to };
@@ -52,7 +75,7 @@ export function computePreservedLogicalRange({ savedRange, oldBars, newBars, def
 
   const rawRightGap = savedRange.to - (oldLen - 1);
   if (rawRightGap >= -1.5) {
-    const rightGap = Math.min(Math.max(rawRightGap, 0), 16);
+    const rightGap = rawRightGap;
     const to = newLen - 1 + rightGap;
     return { from: to - span, to };
   }
@@ -69,28 +92,154 @@ export function computePreservedLogicalRange({ savedRange, oldBars, newBars, def
   return { from: savedRange.from, to: savedRange.to };
 }
 
-/**
- * Pure live tick processor for OHLC bars.
- * - Within the current bar window: updates high/low/close in place.
- * - Once `nowMs >= lastBar._t * 1000 + intervalMs`: rolls over and appends a
- *   new candle aligned to the interval grid (open = previous bar close).
- */
-export function applyLivePriceTick(bars, price, intervalMs, nowMs = Date.now()) {
-  const p = Number(price);
-  if (!Array.isArray(bars) || bars.length === 0 || !Number.isFinite(p) || p <= 0) {
-    return { bar: null, rolled: false, bars: bars || [] };
+// A logical unit is one candle. Millisecond ranges cannot be shared between
+// a minute and a daily pane: their intersection may contain only one candle.
+export function describeViewport(range, bars, interval) {
+  if (!range || !bars.length || !Number.isFinite(range.from) || !Number.isFinite(range.to) || range.to <= range.from) return null;
+  const last = bars.length - 1;
+  const anchor = Math.min(last, Math.max(0, Math.round(range.to)));
+  return {
+    interval, span: range.to - range.from, rightGap: range.to - last,
+    anchorTime: bars[anchor]._t, offset: range.to - anchor
+  };
+}
+
+export function linkedLogicalRange(view, bars, interval) {
+  if (!view || !bars.length || !Number.isFinite(view.span) || view.span <= 0 || !Number.isFinite(view.rightGap)) return null;
+  const span = Math.max(6, view.span);
+  const last = bars.length - 1;
+  let to = last + view.rightGap;
+  if (view.interval === interval && view.rightGap < -0.5) {
+    const anchor = bars.findIndex((b) => b._t === view.anchorTime);
+    if (anchor >= 0) to = anchor + view.offset;
   }
+  // Keep a useful overlap even when the destination has shorter history.
+  const overlap = Math.min(last, Math.ceil(span * 0.5));
+  to = Math.max(overlap, Math.min(last + span - overlap, to));
+  return { from: to - span, to };
+}
+
+function validOhlc({open, high, low, close}) {
+  return [open, high, low, close].every((n) => Number.isFinite(n) && n > 0) &&
+    low <= Math.min(open, close) && high >= Math.max(open, close);
+}
+
+/**
+ * Pure live tick / C2 kline processor for OHLCV bars.
+ * - Supports either scalar `price` OR a structured C2 kline tick `{ price, close, open, high, low, volume, barVolume, time, isClosed }`.
+ * - Updates volume even when price is identical (e.g. 100 -> 150 -> 180 at unchanged price).
+ * - Never rolls intraday candles when `allowRoll === false` (e.g. FX daily-only fallback).
+ * - Never appends duplicate candles for the same bar open timestamp.
+ */
+export function applyLivePriceTick(bars, priceOrTick, intervalMs, nowMs = Date.now(), { allowRoll = true } = {}) {
+  if (!Array.isArray(bars) || bars.length === 0) {
+    return { bar: null, volume: 0, rolled: false, changed: false, bars: bars || [] };
+  }
+
+  const isObj = priceOrTick && typeof priceOrTick === "object";
+  const rawPrice = isObj ? (priceOrTick.close ?? priceOrTick.price) : priceOrTick;
+  const p = Number(rawPrice);
+  if (!Number.isFinite(p) || p <= 0) {
+    return { bar: null, volume: 0, rolled: false, changed: false, bars };
+  }
+
+  const rawVolume = isObj ? priceOrTick.barVolume ?? priceOrTick.volume : null;
+  const explicitVol = rawVolume == null ? null : Number(rawVolume);
+  const hasValidVol = Number.isFinite(explicitVol) && explicitVol >= 0;
+
   const stepMs = Number(intervalMs) > 0 ? Number(intervalMs) : 60_000;
   const stepSec = Math.max(1, Math.floor(stepMs / 1000));
   const last = bars[bars.length - 1];
   const lastSec = Number(last._t ?? Math.floor(Number(last.time) / 1000));
   const lastOpenMs = lastSec * 1000;
 
-  if (Number.isFinite(nowMs) && nowMs >= lastOpenMs + stepMs) {
+  // Structured C2 kline carrying explicit open timestamp
+  if (isObj && Number.isFinite(Number(priceOrTick.time)) && Number(priceOrTick.time) > 0) {
+    const rawT = Number(priceOrTick.time);
+    const kSec = rawT >= 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+    const same = kSec === lastSec;
+    const eventTime = Number(priceOrTick.eventTimeMs);
+    const reject = { bar: null, volume: last.volume || 0, rolled: false, changed: false, bars };
+    if (kSec < lastSec || (kSec - lastSec) % stepSec !== 0) return reject;
+    if (same && ((last.isClosed && !priceOrTick.isClosed) ||
+        (Number.isFinite(eventTime) && eventTime < last.eventTimeMs) ||
+        (hasValidVol && explicitVol < last.volume && !priceOrTick.isClosed))) return reject;
+    const o = Number(priceOrTick.open ?? (same ? last.open : p));
+    const h = Number(priceOrTick.high ?? Math.max(o, p, same ? last.high : p));
+    const l = Number(priceOrTick.low ?? Math.min(o, p, same ? last.low : p));
+    if (!validOhlc({ open: o, high: h, low: l, close: p })) return reject;
+    const v = hasValidVol ? explicitVol : (same ? (last.volume || 0) : 0);
+    const eventTimeMs = Number.isFinite(eventTime) ? eventTime : (same ? last.eventTimeMs : undefined);
+
+    if (kSec > lastSec) {
+      if (!allowRoll) {
+        return { bar: null, volume: last.volume || 0, rolled: false, changed: false, bars };
+      }
+      const nextBar = { _t: kSec, time: kSec * 1000, eventTimeMs, open: o, high: h, low: l, close: p, volume: v, isClosed: Boolean(priceOrTick.isClosed) };
+      const nextBars = [...bars, nextBar];
+      return {
+        bar: { time: kSec, open: nextBar.open, high: nextBar.high, low: nextBar.low, close: nextBar.close },
+        volume: v,
+        rolled: true,
+        changed: true,
+        isClosed: Boolean(priceOrTick.isClosed),
+        bars: nextBars
+      };
+    }
+
+    const updatedInternal = {
+      ...last,
+      _t: lastSec,
+      open: o,
+      eventTimeMs,
+      high: h,
+      low: l,
+      close: p,
+      volume: v,
+      isClosed: Boolean(priceOrTick.isClosed)
+    };
+    const changed =
+      updatedInternal.eventTimeMs !== last.eventTimeMs ||
+      updatedInternal.open !== last.open ||
+      updatedInternal.high !== last.high ||
+      updatedInternal.low !== last.low ||
+      updatedInternal.close !== last.close ||
+      updatedInternal.volume !== (last.volume || 0) ||
+      Boolean(updatedInternal.isClosed) !== Boolean(last.isClosed);
+
+    if (!changed) {
+      return { bar: null, volume: last.volume || 0, rolled: false, changed: false, bars };
+    }
+    const nextBars = bars.slice();
+    nextBars[nextBars.length - 1] = updatedInternal;
+    return {
+      bar: {
+        time: lastSec,
+        open: updatedInternal.open,
+        high: updatedInternal.high,
+        low: updatedInternal.low,
+        close: updatedInternal.close
+      },
+      volume: v,
+      rolled: false,
+      changed: true,
+      isClosed: Boolean(priceOrTick.isClosed),
+      bars: nextBars
+    };
+  }
+
+  if (last.isClosed && nowMs < lastOpenMs + stepMs) {
+    return { bar: null, volume: last.volume || 0, rolled: false, changed: false, bars };
+  }
+  // Time-based candle rollover (disabled when allowRoll === false, e.g. FX daily-only)
+  if (allowRoll && Number.isFinite(nowMs) && nowMs >= lastOpenMs + stepMs) {
     const stepsAhead = Math.floor((nowMs - lastOpenMs) / stepMs);
+    // A quote after a gap cannot establish the intervening OHLC. Wait for the actual bar.
+    if (stepsAhead > 1) return { bar: null, volume: 0, rolled: false, changed: false, bars };
     const nextSec = lastSec + stepsAhead * stepSec;
     const prevClose = Number(last.close);
     const open = Number.isFinite(prevClose) && prevClose > 0 ? prevClose : p;
+    const vol = hasValidVol ? explicitVol : 0;
     const nextBar = {
       _t: nextSec,
       time: nextSec * 1000,
@@ -98,22 +247,33 @@ export function applyLivePriceTick(bars, price, intervalMs, nowMs = Date.now()) 
       high: Math.max(open, p),
       low: Math.min(open, p),
       close: p,
-      volume: 0
+      volume: vol
     };
     const nextBars = [...bars, nextBar];
     return {
       bar: { time: nextSec, open: nextBar.open, high: nextBar.high, low: nextBar.low, close: nextBar.close },
+      volume: vol,
       rolled: true,
+      changed: true,
       bars: nextBars
     };
+  }
+
+  const nextVol = hasValidVol ? explicitVol : (last.volume || 0);
+  const nextHigh = Math.max(Number(last.high), p);
+  const nextLow = Math.min(Number(last.low), p);
+  const changed = p !== last.close || nextHigh !== last.high || nextLow !== last.low || nextVol !== (last.volume || 0);
+  if (!changed) {
+    return { bar: null, volume: nextVol, rolled: false, changed: false, bars };
   }
 
   const updatedInternal = {
     ...last,
     _t: lastSec,
-    high: Math.max(Number(last.high), p),
-    low: Math.min(Number(last.low), p),
-    close: p
+    high: nextHigh,
+    low: nextLow,
+    close: p,
+    volume: nextVol
   };
   const nextBars = bars.slice();
   nextBars[nextBars.length - 1] = updatedInternal;
@@ -125,7 +285,9 @@ export function applyLivePriceTick(bars, price, intervalMs, nowMs = Date.now()) 
       low: updatedInternal.low,
       close: updatedInternal.close
     },
+    volume: nextVol,
     rolled: false,
+    changed: true,
     bars: nextBars
   };
 }
@@ -181,21 +343,21 @@ function rsiSeries(bars, period = 14) {
 function getThemeColors() {
   const s = getComputedStyle(document.documentElement);
   return {
-    bg: s.getPropertyValue("--bg").trim() || "#0a0b0d",
-    panel: s.getPropertyValue("--bg-panel").trim() || "#101216",
-    border: s.getPropertyValue("--border").trim() || "#20242c",
-    borderStrong: s.getPropertyValue("--border-strong").trim() || "#2b303a",
-    text: s.getPropertyValue("--text-dim").trim() || "#a7adb8",
-    accent: s.getPropertyValue("--amber").trim() || "#e0a83f",
+    bg: s.getPropertyValue("--bg").trim() || "#080808",
+    panel: s.getPropertyValue("--bg-panel").trim() || "#101010",
+    border: s.getPropertyValue("--border").trim() || "#292927",
+    borderStrong: s.getPropertyValue("--border-strong").trim() || "#41413b",
+    text: s.getPropertyValue("--text-dim").trim() || "#c0c0b8",
+    accent: s.getPropertyValue("--amber").trim() || "#ffda24",
+    accentText: s.getPropertyValue("--accent-ink").trim() || "#141200",
     up: s.getPropertyValue("--up").trim() || "#35c08f",
     down: s.getPropertyValue("--down").trim() || "#e06464",
-    gold: s.getPropertyValue("--cyan").trim() || "#d8b26a",
-    grid: s.getPropertyValue("--grid-line").trim() || "rgba(255,255,255,0.035)",
-    crosshair: s.getPropertyValue("--crosshair-line").trim() || "rgba(224,168,63,0.45)"
+    gold: s.getPropertyValue("--cyan").trim() || "#E4C56A",
+    grid: s.getPropertyValue("--grid-line").trim() || "rgba(255,255,255,0.04)",
+    crosshair: s.getPropertyValue("--crosshair-line").trim() || "rgba(255,218,36,0.55)"
   };
 }
 
-// Convert a #rgb / #rrggbb token to rgba() so chart overlays inherit the palette.
 function withAlpha(color, alpha) {
   const c = String(color || "").trim();
   if (c.startsWith("#")) {
@@ -210,12 +372,84 @@ function withAlpha(color, alpha) {
     }
   }
   if (c.startsWith("rgb")) return c;
-  return c || `rgba(224, 168, 63, ${alpha})`;
+  return c || `rgba(246, 201, 69, ${alpha})`;
 }
 
-export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBollingerAndRsi = true } = {}) {
+export function filterDrawableAlerts(alerts) {
+  return (alerts || []).filter((a) => {
+    if (!a) return false;
+    if (a.op === "+%" || a.op === "-%") return false;
+    return (a.op === ">" || a.op === ">=" || a.op === "<" || a.op === "<=") && Number.isFinite(Number(a.threshold));
+  });
+}
+
+export function createTradingViewChart(
+  mountEl,
+  hudEl,
+  {
+    onBarClose,
+    includeBollingerAndRsi = true,
+    tzMode = "local",
+    onLoadDrawings = null,
+    onSaveDrawings = null,
+    onVisibleRangeChange = null,
+    onCrosshairSync = null
+  } = {}
+) {
   const LWC = window.LightweightCharts;
   const tc = getThemeColors();
+  let colors = tc;
+  let destroyed = false;
+
+  let state = {
+    symbolKey: "",
+    interval: "4h",
+    intervalMs: intervalToMs("4h"),
+    allowIntradayRoll: true,
+    dailyReferenceOnly: false,
+    tzMode: tzMode || "local",
+    precision: 2,
+    priceMeta: 2,
+    bars: [],
+    lastBar: null,
+    showVol: true,
+    showBoll: true,
+    showMa: true,
+    showRsi: true,
+    tool: "cursor",
+    pendingPoint: null,
+    userPriceLines: [],
+    userTrendSeries: [],
+    drawingRecords: { hlines: [], trends: [] },
+    alertPriceLines: [],
+    crosshairActive: false,
+    lastRolledNotifiedTime: 0,
+    suppressRangeCallback: false,
+    suppressCrosshair: false,
+    lastStreamTime: 0
+  };
+
+  const makeTimeFormatter = () => (timeVal) => {
+    const tSec = typeof timeVal === "number" ? timeVal : null;
+    if (!Number.isFinite(tSec)) return "";
+    const preserveDay = isDailyOrHigherInterval(state.interval);
+    return formatTimestamp(tSec, {
+      tzMode: state.tzMode,
+      style: preserveDay ? "date" : "datetime",
+      preserveRawDay: preserveDay
+    });
+  };
+
+  const makeTickMarkFormatter = () => (timeVal) => {
+    const tSec = typeof timeVal === "number" ? timeVal : null;
+    if (!Number.isFinite(tSec)) return "";
+    const preserveDay = isDailyOrHigherInterval(state.interval);
+    return formatTimestamp(tSec, {
+      tzMode: state.tzMode,
+      style: preserveDay ? "date" : "mdhm",
+      preserveRawDay: preserveDay
+    });
+  };
 
   const chart = LWC.createChart(mountEl, {
     autoSize: true,
@@ -224,11 +458,17 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
       textColor: tc.text,
       fontFamily: '"SF Mono", "JetBrains Mono", Menlo, monospace',
       fontSize: 10.5,
+      // One text credit in Help covers every chart. Keep the plotting area clear.
+      attributionLogo: false,
       panes: {
         separatorColor: tc.borderStrong,
         separatorHoverColor: tc.accent,
         enableResize: true
       }
+    },
+    localization: {
+      timeFormatter: makeTimeFormatter(),
+      priceFormatter: (p) => fmtPrice(p, state.priceMeta)
     },
     grid: {
       vertLines: { color: tc.grid },
@@ -240,6 +480,7 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
       horzLine: { color: tc.crosshair, width: 1, style: LWC.LineStyle.Dashed, labelBackgroundColor: tc.accent }
     },
     rightPriceScale: {
+      minimumWidth: onVisibleRangeChange ? 74 : 0,
       borderColor: tc.borderStrong,
       scaleMargins: { top: 0.08, bottom: 0.22 },
       autoScale: true
@@ -250,8 +491,11 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
       secondsVisible: false,
       rightOffset: 6,
       barSpacing: 7,
-      minBarSpacing: 2,
-      shiftVisibleRangeOnNewBar: true
+      minBarSpacing: onVisibleRangeChange ? 0.5 : 2,
+      maxBarSpacing: 28,
+      lockVisibleTimeRangeOnResize: true,
+      shiftVisibleRangeOnNewBar: true,
+      tickMarkFormatter: makeTickMarkFormatter()
     },
     handleScroll: {
       mouseWheel: true,
@@ -292,11 +536,9 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     lower: chart.addSeries(LWC.LineSeries, { color: withAlpha(tc.gold, 0.35), lineWidth: 1, lineStyle: LWC.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false }, 0)
   } : null;
 
-  // EMA 20 & EMA 50
-  const ema20 = chart.addSeries(LWC.LineSeries, { color: tc.accent, lineWidth: 1.1, priceLineVisible: false, lastValueVisible: false }, 0);
-  const ema50 = chart.addSeries(LWC.LineSeries, { color: "#7f9cc9", lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }, 0);
+  const ema20 = chart.addSeries(LWC.LineSeries, { color: tc.accent, lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }, 0);
+  const ema50 = chart.addSeries(LWC.LineSeries, { color: "#6A9EE8", lineWidth: 1.2, priceLineVisible: false, lastValueVisible: false }, 0);
 
-  // Synchronized RSI(14) Sub-Pane (Pane 1)
   const rsiLine = includeBollingerAndRsi ? chart.addSeries(LWC.LineSeries, {
     color: tc.accent,
     lineWidth: 1.4,
@@ -306,68 +548,90 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
   if (rsiLine) {
     rsiLine.createPriceLine({ price: 70, color: withAlpha(tc.down, 0.35), lineWidth: 1, lineStyle: LWC.LineStyle.Dotted, axisLabelVisible: true, title: "70" });
     rsiLine.createPriceLine({ price: 30, color: withAlpha(tc.up, 0.35), lineWidth: 1, lineStyle: LWC.LineStyle.Dotted, axisLabelVisible: true, title: "30" });
-    try {
-      chart.panes()[1]?.setHeight(82);
-    } catch {}
+    try { chart.panes()[1]?.setHeight(82); } catch {}
   }
 
-  let state = {
-    symbolKey: "",
-    interval: "4h",
-    intervalMs: intervalToMs("4h"),
-    precision: 2,
-    bars: [],
-    lastBar: null,
-    showVol: true,
-    showBoll: true,
-    showMa: true,
-    showRsi: true,
-    tool: "cursor",
-    pendingPoint: null,
-    userPriceLines: [],
-    userTrendSeries: [],
-    drawingRecords: { hlines: [], trends: [] },
-    alertPriceLines: [],
-    crosshairActive: false,
-    lastRolledNotifiedTime: 0
-  };
-
-  function formatTime(tSec) {
-    const d = new Date(tSec * 1000);
-    return d.toISOString().slice(0, 16).replace("T", " ");
+  function formatTimeForHud(tSec) {
+    const preserveDay = isDailyOrHigherInterval(state.interval);
+    return formatTimestamp(tSec, {
+      tzMode: state.tzMode,
+      style: preserveDay ? "date" : "datetime",
+      preserveRawDay: preserveDay
+    });
   }
 
+  function findBarByTime(tSec) {
+    if (state.bars.at(-1)?._t === tSec) return state.bars.at(-1);
+    return state.bars.find((b) => b._t === tSec) || null;
+  }
+
+  const volumeFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+  let hudCache = null;
   function renderHud(bar, rsiVal, extra = "") {
     if (!hudEl || !bar) return;
-    const p = state.precision;
     const chg = bar.open > 0 ? ((bar.close - bar.open) / bar.open) * 100 : 0;
-    const cls = chg >= 0 ? "up" : "down";
+    const cls = chg > 0 ? "up" : chg < 0 ? "down" : "neutral";
+    const internal = findBarByTime(bar.time);
+    // Crosshair events fire for every pixel, even within the same candle.
+    if (internal && internal === hudCache?.bar && rsiVal === hudCache.rsiVal &&
+        extra === hudCache.extra && state.tzMode === hudCache.tzMode) return;
+    hudCache = { bar: internal, rsiVal, extra, tzMode: state.tzMode };
+    const vol = internal?.volume;
+    const volStr = !state.dailyReferenceOnly && vol !== null && vol !== undefined && Number.isFinite(Number(vol))
+      ? ` · V:${volumeFormat.format(vol)}`
+      : "";
+    const fxNote = state.dailyReferenceOnly ? ' · <span class="tone-amber">日频参考汇率</span>' : "";
     hudEl.innerHTML =
-      `<span class="tone-amber">${formatTime(bar.time)}</span>` +
-      ` · O:${bar.open.toFixed(p)} H:${bar.high.toFixed(p)} L:${bar.low.toFixed(p)} C:<strong>${bar.close.toFixed(p)}</strong>` +
-      ` (<span class="${cls}">${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%</span>)` +
+      `<span class="tone-amber">${formatTimeForHud(bar.time)}</span>` +
+      ` · O:${fmtPrice(bar.open, state.priceMeta)} H:${fmtPrice(bar.high, state.priceMeta)} L:${fmtPrice(bar.low, state.priceMeta)} C:<strong>${fmtPrice(bar.close, state.priceMeta)}</strong>` +
+      ` (<span class="${cls}">${chg > 0 ? "+" : ""}${chg.toFixed(2)}%</span>)${volStr}` +
       (rsiVal != null ? ` · RSI:<strong class="tone-amber">${rsiVal.toFixed(1)}</strong>` : "") +
+      fxNote +
       (extra ? ` · <span class="tone-cyan">${extra}</span>` : "");
   }
-
-  // Crosshair floating OHLCV legend
-  chart.subscribeCrosshairMove((param) => {
-    if (!param || !param.time) {
-      state.crosshairActive = false;
-      if (state.lastBar) renderHud(state.lastBar, null, toolHint());
-      return;
-    }
-    state.crosshairActive = true;
-    const cData = param.seriesData.get(candleSeries);
-    const rData = rsiLine && state.showRsi ? param.seriesData.get(rsiLine) : null;
-    if (cData) renderHud(cData, rData?.value ?? null, toolHint());
-  });
 
   function toolHint() {
     if (state.tool === "hline") return "点击图表放置水平支撑/阻力线";
     if (state.tool === "trend") return state.pendingPoint ? "点击第二个点完成趋势线" : "趋势线：点击起点";
     if (state.tool === "measure") return state.pendingPoint ? "点击终点测算涨跌幅" : "测距尺：点击起点";
     return "拖拽平移 · 滚轮缩放 · 拖右轴拉伸";
+  }
+
+  chart.subscribeCrosshairMove((param) => {
+    if (destroyed) return;
+    if (!param || !param.time) {
+      state.crosshairActive = false;
+      if (state.lastBar) renderHud(state.lastBar, null, toolHint());
+      if (!state.suppressCrosshair) onCrosshairSync?.(null);
+      return;
+    }
+    state.crosshairActive = true;
+    const cData = param.seriesData.get(candleSeries);
+    const rData = rsiLine && state.showRsi ? param.seriesData.get(rsiLine) : null;
+    if (cData) renderHud(cData, rData?.value ?? null, toolHint());
+    if (!state.suppressCrosshair) onCrosshairSync?.({ time: param.time, price: cData?.close ?? null });
+  });
+
+  function viewport() {
+    if (destroyed || !state.bars.length) return null;
+    return describeViewport(chart.timeScale().getVisibleLogicalRange(), state.bars, state.interval);
+  }
+
+  if (onVisibleRangeChange) chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+    if (destroyed || state.suppressRangeCallback || !range) return;
+    onVisibleRangeChange(describeViewport(range, state.bars, state.interval));
+  });
+
+  function persistDrawings() {
+    if (!state.symbolKey) return;
+    if (typeof onSaveDrawings === "function") {
+      onSaveDrawings(state.symbolKey, {
+        hlines: [...state.drawingRecords.hlines],
+        trends: state.drawingRecords.trends.map((pts) => pts.map((p) => ({ ...p })))
+      });
+    } else {
+      saveChartDrawings(state.symbolKey, state.drawingRecords);
+    }
   }
 
   function addHorizontalLine(price, persist = true) {
@@ -381,9 +645,7 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     });
     state.userPriceLines.push(line);
     state.drawingRecords.hlines.push(price);
-    if (persist && state.symbolKey) {
-      saveChartDrawings(state.symbolKey, state.drawingRecords);
-    }
+    if (persist) persistDrawings();
   }
 
   function addTrendLine(pts, persist = true) {
@@ -397,14 +659,11 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     ts.setData(pts);
     state.userTrendSeries.push(ts);
     state.drawingRecords.trends.push(pts);
-    if (persist && state.symbolKey) {
-      saveChartDrawings(state.symbolKey, state.drawingRecords);
-    }
+    if (persist) persistDrawings();
   }
 
-  // Interactive Drawing Click Handler
   chart.subscribeClick((param) => {
-    if (!param || !param.point || state.tool === "cursor") return;
+    if (destroyed || !param || !param.point || state.tool === "cursor") return;
     const price = candleSeries.coordinateToPrice(param.point.y);
     if (price == null || !Number.isFinite(price)) return;
 
@@ -417,7 +676,7 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     if (state.tool === "trend") {
       if (!state.pendingPoint) {
         state.pendingPoint = { time: param.time, value: price };
-        renderHud(state.lastBar, null, `起点 ${price.toFixed(state.precision)} → 点击终点`);
+        renderHud(state.lastBar, null, `起点 ${fmtPrice(price, state.priceMeta)} → 点击终点`);
       } else {
         const p1 = state.pendingPoint;
         const p2 = { time: param.time, value: price };
@@ -433,7 +692,7 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     if (state.tool === "measure") {
       if (!state.pendingPoint) {
         state.pendingPoint = { time: param.time, value: price };
-        renderHud(state.lastBar, null, `测距起点 ${price.toFixed(state.precision)} → 点击终点`);
+        renderHud(state.lastBar, null, `测距起点 ${fmtPrice(price, state.priceMeta)} → 点击终点`);
       } else {
         const p1 = state.pendingPoint;
         state.pendingPoint = null;
@@ -442,7 +701,7 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
         const idx1 = state.bars.findIndex((b) => b._t === p1.time);
         const idx2 = state.bars.findIndex((b) => b._t === param.time);
         const barDiff = idx1 >= 0 && idx2 >= 0 ? Math.abs(idx2 - idx1) : "--";
-        renderHud(state.lastBar, null, `测距: ${diff >= 0 ? "+" : ""}${diff.toFixed(state.precision)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%) · ${barDiff} 根K线`);
+        renderHud(state.lastBar, null, `测距: ${diff >= 0 ? "+" : ""}${fmtPrice(diff, state.priceMeta)} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%) · ${barDiff} 根K线`);
       }
     }
   });
@@ -458,20 +717,15 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     state.userTrendSeries = [];
     state.drawingRecords = { hlines: [], trends: [] };
     state.pendingPoint = null;
-    if (persistClear && state.symbolKey) {
-      saveChartDrawings(state.symbolKey, state.drawingRecords);
-    }
+    if (persistClear) persistDrawings();
   }
 
   function restoreSavedDrawings(symbolKey) {
     if (!symbolKey) return;
-    const saved = loadChartDrawings(symbolKey);
-    for (const price of saved.hlines) {
-      addHorizontalLine(price, false);
-    }
-    for (const pts of saved.trends) {
-      addTrendLine(pts, false);
-    }
+    const saved = typeof onLoadDrawings === "function" ? onLoadDrawings(symbolKey) : loadChartDrawings(symbolKey);
+    if (!saved) return;
+    for (const price of saved.hlines || []) addHorizontalLine(price, false);
+    for (const pts of saved.trends || []) addTrendLine(pts, false);
   }
 
   function applyVisibility() {
@@ -483,10 +737,26 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     }
     if (rsiLine) {
       rsiLine.applyOptions({ visible: state.showRsi });
-      try {
-        chart.panes()[1]?.setHeight(state.showRsi ? 82 : 0);
-      } catch {}
+      try { chart.panes()[1]?.setHeight(state.showRsi ? 82 : 0); } catch {}
     }
+  }
+
+  // The EMA through the previous candle stays fixed during live updates.
+  const emaPrefixes = new Map();
+  function updateLiveEma(period, series) {
+    const bars = state.bars;
+    if (bars.length < period) return;
+    const k = 2 / (period + 1);
+    const prior = bars.at(-2);
+    let prefix = emaPrefixes.get(period);
+    if (prefix?.bar !== prior) {
+      let value = bars[0].close;
+      for (let i = 1; i < bars.length - 1; i++) value = bars[i].close * k + value * (1 - k);
+      prefix = { bar: prior, value };
+      emaPrefixes.set(period, prefix);
+    }
+    const last = bars.at(-1);
+    series.update({ time: last._t, value: last.close * k + prefix.value * (1 - k) });
   }
 
   function updateLastIndicatorPoints() {
@@ -499,10 +769,8 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
         bollinger.lower.update(bands.lower.at(-1));
       }
     }
-    const e20 = emaSeries(state.bars, 20);
-    if (e20.length) ema20.update(e20[e20.length - 1]);
-    const e50 = emaSeries(state.bars, 50);
-    if (e50.length) ema50.update(e50[e50.length - 1]);
+    updateLiveEma(20, ema20);
+    updateLiveEma(50, ema50);
     if (rsiLine) {
       const r14 = rsiSeries(state.bars, 14);
       if (r14.length) rsiLine.update(r14.at(-1));
@@ -512,50 +780,86 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
   function normalizeBars(bars) {
     const map = new Map();
     for (const b of bars || []) {
-      const t = Math.floor(Number(b.time) / 1000);
-      if (Number.isFinite(t) && t > 0) map.set(t, { ...b, _t: t });
+      const rawT = Number(b.time);
+      const t = rawT >= 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+      if (Number.isFinite(t) && t > 0 && validOhlc(b)) map.set(t, { ...b, _t: t });
     }
     return Array.from(map.values()).sort((a, b) => a._t - b._t);
   }
 
-  function applyAlertLines(alerts, colors) {
+  function applyAlertLines(alerts, colors = getThemeColors()) {
     for (const pl of state.alertPriceLines) {
       try { candleSeries.removePriceLine(pl); } catch {}
     }
     state.alertPriceLines = [];
-    for (const a of alerts || []) {
-      if ((a.op === ">" || a.op === ">=" || a.op === "<" || a.op === "<=") && Number.isFinite(a.threshold)) {
-        state.alertPriceLines.push(
-          candleSeries.createPriceLine({
-            price: a.threshold,
-            color: colors.accent,
-            lineWidth: 1,
-            lineStyle: LWC.LineStyle.LargeDashed,
-            axisLabelVisible: true,
-            title: `预警 ${a.op}`
-          })
-        );
-      }
+    for (const a of filterDrawableAlerts(alerts)) {
+      const isTriggered = a.status === "triggered" || a.triggered;
+      state.alertPriceLines.push(
+        candleSeries.createPriceLine({
+          price: Number(a.threshold),
+          color: isTriggered ? colors.down : colors.accent,
+          lineWidth: 1,
+          lineStyle: LWC.LineStyle.LargeDashed,
+          axisLabelVisible: true,
+          title: `${isTriggered ? "已触发" : "预警"} ${a.op}`
+        })
+      );
     }
   }
 
-  function setDataInternal({ symbolKey, interval = "4h", bars, precision = 2, alerts = [], preserveRange = false }) {
+  function applyTimeScaleSettings() {
+    const preserveDay = isDailyOrHigherInterval(state.interval);
+    chart.applyOptions({
+      localization: {
+        timeFormatter: makeTimeFormatter(),
+        priceFormatter: (p) => fmtPrice(p, state.priceMeta)
+      },
+      timeScale: {
+        timeVisible: !preserveDay,
+        secondsVisible: false,
+        tickMarkFormatter: makeTickMarkFormatter()
+      }
+    });
+  }
+
+  function setDataInternal({
+    symbolKey,
+    interval = "4h",
+    bars,
+    precision = 2,
+    priceMeta = null,
+    alerts = [],
+    preserveRange = false,
+    allowIntradayRoll = true,
+    dailyReferenceOnly = false
+  }) {
+    if (destroyed) return;
     const sameSymbol = symbolKey && symbolKey === state.symbolKey;
     const oldBars = sameSymbol ? state.bars : [];
     const savedRange = preserveRange && sameSymbol ? chart.timeScale().getVisibleLogicalRange() : null;
     state.symbolKey = symbolKey || "";
     state.interval = interval || "4h";
     state.intervalMs = intervalToMs(state.interval);
-    state.precision = Math.min(6, Math.max(0, precision));
-    if (!sameSymbol) state.lastRolledNotifiedTime = 0;
+    state.allowIntradayRoll = Boolean(allowIntradayRoll);
+    state.dailyReferenceOnly = Boolean(dailyReferenceOnly);
 
     const clean = normalizeBars(bars);
     state.bars = clean;
+    emaPrefixes.clear();
+    hudCache = null;
+    const samplePrice = clean[clean.length - 1]?.close ?? null;
+    state.priceMeta = priceMeta ?? precision;
+    const pf = chartPriceFormat(samplePrice, state.priceMeta);
+    state.precision = pf.precision;
+    if (!sameSymbol) {
+      state.lastRolledNotifiedTime = 0;
+      state.lastStreamTime = 0;
+      state.crosshairActive = false;
+      chart.priceScale("right").setAutoScale(true);
+    }
 
-    const minMove = Number((1 / Math.pow(10, state.precision)).toFixed(state.precision));
-    candleSeries.applyOptions({
-      priceFormat: { type: "price", precision: state.precision, minMove }
-    });
+    candleSeries.applyOptions({ priceFormat: pf });
+    applyTimeScaleSettings();
 
     const colors = getThemeColors();
     const candleData = clean.map((b) => ({
@@ -564,7 +868,7 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     const volData = clean.map((b) => ({
       time: b._t,
       value: b.volume || 0,
-      color: b.close >= b.open ? withAlpha(colors.up, 0.3) : withAlpha(colors.down, 0.32)
+      color: b.close >= b.open ? withAlpha(colors.up, 0.34) : withAlpha(colors.down, 0.34)
     }));
 
     candleSeries.setData(candleData);
@@ -599,27 +903,59 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
         defaultRightOffset: 6
       });
       if (nextRange) {
-        chart.timeScale().setVisibleLogicalRange(nextRange);
+        state.suppressRangeCallback = true;
+        try { chart.timeScale().setVisibleLogicalRange(nextRange); } finally { state.suppressRangeCallback = false; }
       }
     }
     if (state.lastBar && !state.crosshairActive) renderHud(state.lastBar, null, toolHint());
   }
 
   return {
+    getState() {
+      const lastInternal = state.bars.length ? state.bars[state.bars.length - 1] : null;
+      return {
+        symbolKey: state.symbolKey,
+        interval: state.interval,
+        precision: state.precision,
+        barCount: state.bars.length,
+        viewport: viewport(),
+        lastBar: lastInternal ? {
+          time: lastInternal.time,
+          open: lastInternal.open,
+          high: lastInternal.high,
+          low: lastInternal.low,
+          close: lastInternal.close,
+          volume: lastInternal.volume,
+          isClosed: Boolean(lastInternal.isClosed)
+        } : null,
+        drawingsCount: state.drawingRecords.hlines.length + state.drawingRecords.trends.length,
+        alertLineCount: state.alertPriceLines.length
+      };
+    },
+
     setData(opts) {
       setDataInternal(opts);
     },
 
-    /**
-     * Silent background bar synchronization (e.g. right after a candle rollover).
-     * - Refuses stale server snapshots older than the locally rolled candle so the
-     *   chart never flickers backward and re-triggers rollover loops.
-     * - Uses incremental series.update() when only the newest bar changed; otherwise
-     *   uses drift-free anchored setData() to keep zoom ratio and right edge locked.
-     */
-    syncBars({ symbolKey, interval = "4h", bars, precision = 2, alerts = [] }) {
-      if (!symbolKey || symbolKey !== state.symbolKey || !state.bars.length) {
-        setDataInternal({ symbolKey, interval, bars, precision, alerts, preserveRange: true });
+    updateAlertLines(alerts) {
+      if (destroyed) return;
+      applyAlertLines(alerts, getThemeColors());
+    },
+
+    setTimezone(nextTzMode) {
+      if (destroyed) return;
+      state.tzMode = nextTzMode === "utc" ? "utc" : "local";
+      applyTimeScaleSettings();
+      if (state.lastBar && !state.crosshairActive) renderHud(state.lastBar, null, toolHint());
+    },
+
+    syncBars({ symbolKey, interval = "4h", bars, precision = 2, priceMeta = null, alerts = [], allowIntradayRoll = true, dailyReferenceOnly = false }) {
+      if (destroyed) return { applied: false, stale: true };
+      if (!symbolKey || symbolKey !== state.symbolKey || interval !== state.interval) {
+        return { applied: false, stale: true };
+      }
+      if (!state.bars.length) {
+        setDataInternal({ symbolKey, interval, bars, precision, priceMeta, alerts, preserveRange: true, allowIntradayRoll, dailyReferenceOnly });
         return { applied: true, stale: false };
       }
 
@@ -629,22 +965,16 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
       const curLast = state.bars[state.bars.length - 1];
       const incLast = incoming[incoming.length - 1];
 
-      // Never overwrite a newer locally-rolled candle with a stale cached server snapshot!
       if (incLast._t < curLast._t) {
         return { applied: false, stale: true };
       }
 
-      // Preserve live intraday extremes on the active newest bar so price doesn't snap backward
       if (incLast._t === curLast._t) {
-        incLast.high = Math.max(incLast.high, curLast.high);
-        incLast.low = Math.min(incLast.low, curLast.low);
-        if (Number.isFinite(curLast.close) && curLast.close > 0) {
-          incLast.close = curLast.close;
+        if (!incLast.isClosed && (curLast.isClosed || (curLast.volume || 0) >= (incLast.volume || 0))) {
+          incoming[incoming.length - 1] = curLast;
         }
       }
 
-      // Fast path: if only the last bar's fields changed (same bar timestamps & unchanged previous bar),
-      // update incrementally without touching full series data or timeScale at all.
       const curPrev = state.bars.length >= 2 ? state.bars[state.bars.length - 2] : null;
       const incPrev = incoming.length >= 2 ? incoming[incoming.length - 2] : null;
       const prevUnchanged =
@@ -658,6 +988,7 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
           (incPrev.volume || 0) === (curPrev.volume || 0));
 
       if (incLast._t === curLast._t && prevUnchanged) {
+        if (incoming.at(-1) === curLast) return { applied: false, stale: false, incremental: true };
         const nextBars = state.bars.slice();
         nextBars[nextBars.length - 1] = incLast;
         state.bars = nextBars;
@@ -668,44 +999,54 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
         volumeSeries.update({
           time: incLast._t,
           value: incLast.volume || 0,
-          color: incLast.close >= incLast.open ? withAlpha(colors.up, 0.3) : withAlpha(colors.down, 0.32)
+          color: incLast.close >= incLast.open ? withAlpha(colors.up, 0.34) : withAlpha(colors.down, 0.34)
         });
         updateLastIndicatorPoints();
         if (!state.crosshairActive) renderHud(state.lastBar, null, toolHint());
         return { applied: true, stale: false, incremental: true };
       }
 
-      // Previous candle closed with official OHLCV revision or multiple bars caught up:
-      // refresh full series using drift-free range anchoring.
-      setDataInternal({ symbolKey, interval, bars: incoming, precision, alerts, preserveRange: true });
+      setDataInternal({ symbolKey, interval, bars: incoming, precision, priceMeta, alerts, preserveRange: true, allowIntradayRoll, dailyReferenceOnly });
       return { applied: true, stale: false, incremental: false };
     },
 
-    // Smooth real-time last-candle update with automatic interval rollover (NEVER resets pan/zoom!)
-    updateLivePrice(price, nowMs = Date.now()) {
-      const p = Number(price);
-      if (!state.bars.length || !Number.isFinite(p) || p <= 0) return false;
-      const curLast = state.bars[state.bars.length - 1];
-      const willRoll = Number.isFinite(nowMs) && nowMs >= curLast._t * 1000 + state.intervalMs;
-      if (!willRoll && p === curLast.close) return false;
+    updateLivePrice(priceOrTick, nowMs = Date.now()) {
+      if (destroyed || !state.bars.length || state.dailyReferenceOnly) return false;
+      if (priceOrTick?.time != null) {
+        if (!Number.isFinite(Number(priceOrTick.time)) || Number(priceOrTick.time) <= 0 ||
+            !priceOrTick.interval || !doesKlineMatchTarget(priceOrTick, { quote: state.priceMeta, interval: state.interval })) return false;
+      } else {
+        // A 24h ticker is not an OHLC event. Never use it to roll a candle,
+        // re-open a closed bar or overwrite a more recent exchange stream.
+        const last = state.bars.at(-1);
+        if (!priceOrTick?.quote || !doesKlineMatchTarget(priceOrTick.quote, { quote: state.priceMeta }) ||
+            last.isClosed || nowMs < last._t * 1000 || nowMs >= last._t * 1000 + state.intervalMs ||
+            (state.lastStreamTime && nowMs - state.lastStreamTime < 6000)) return false;
+      }
+      const res = applyLivePriceTick(state.bars, priceOrTick, state.intervalMs, nowMs, {
+        allowRoll: state.allowIntradayRoll
+      });
+      if (!res.changed || !res.bar) return false;
 
-      const res = applyLivePriceTick(state.bars, p, state.intervalMs, nowMs);
-      if (!res.bar) return false;
+      if (priceOrTick?.time != null) state.lastStreamTime = nowMs;
+      const previous = state.bars.at(-1);
       state.bars = res.bars;
+      if (!res.rolled && previous.open === res.bar.open && previous.high === res.bar.high &&
+          previous.low === res.bar.low && previous.close === res.bar.close && previous.volume === res.volume &&
+          Boolean(previous.isClosed) === Boolean(res.isClosed)) return false;
       state.lastBar = res.bar;
       candleSeries.update(res.bar);
 
-      const c = getThemeColors();
-      const latestInternal = state.bars[state.bars.length - 1];
+      const c = colors;
       volumeSeries.update({
         time: res.bar.time,
-        value: res.rolled ? 0 : (latestInternal?.volume || 0),
-        color: res.bar.close >= res.bar.open ? withAlpha(c.up, 0.3) : withAlpha(c.down, 0.32)
+        value: res.volume || 0,
+        color: res.bar.close >= res.bar.open ? withAlpha(c.up, 0.34) : withAlpha(c.down, 0.34)
       });
-      updateLastIndicatorPoints();
+      if (res.rolled || previous.close !== res.bar.close) updateLastIndicatorPoints();
       if (!state.crosshairActive) renderHud(state.lastBar, null, toolHint());
 
-      if (res.rolled && res.bar.time !== state.lastRolledNotifiedTime) {
+      if ((res.rolled || res.isClosed) && res.bar.time !== state.lastRolledNotifiedTime) {
         state.lastRolledNotifiedTime = res.bar.time;
         if (typeof onBarClose === "function") {
           onBarClose({ symbolKey: state.symbolKey, interval: state.interval, bar: res.bar });
@@ -714,12 +1055,49 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
       return res.rolled;
     },
 
+    getViewport: viewport,
+
+    setLinkedViewport(view) {
+      if (destroyed) return;
+      const range = linkedLogicalRange(view, state.bars, state.interval);
+      if (!range) return;
+      const current = chart.timeScale().getVisibleLogicalRange();
+      if (current && Math.abs(current.from - range.from) < 0.01 && Math.abs(current.to - range.to) < 0.01) return;
+      state.suppressRangeCallback = true;
+      try { chart.timeScale().setVisibleLogicalRange(range); }
+      finally { state.suppressRangeCallback = false; }
+      return true;
+    },
+
+    resetView() {
+      if (destroyed || !state.bars.length) return;
+      chart.priceScale("right").setAutoScale(true);
+      chart.timeScale().setVisibleLogicalRange(computePreservedLogicalRange({ newBars: state.bars }));
+    },
+
+    setCrosshairExternal(point) {
+      if (destroyed) return;
+      state.suppressCrosshair = true;
+      try {
+        const bar = point?.time && state.bars.findLast((b) => b._t <= point.time);
+        const visible = bar && chart.timeScale().getVisibleRange();
+        if (bar && visible && bar._t >= visible.from && bar._t <= visible.to &&
+            (point.time - bar._t) * 1000 < state.intervalMs) {
+          chart.setCrosshairPosition(bar.close, bar._t, candleSeries);
+        } else {
+          chart.clearCrosshairPosition();
+        }
+      } finally { state.suppressCrosshair = false; }
+    },
+
     setOverlays(opts) {
+      if (destroyed) return;
       Object.assign(state, opts);
       applyVisibility();
     },
 
     setTool(tool) {
+      if (destroyed) return;
       state.pendingPoint = null;
       if (tool === "fit") {
         chart.timeScale().fitContent();
@@ -727,7 +1105,7 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
       }
       if (tool === "clear") {
         clearDrawings(true);
-        renderHud(state.lastBar, null, "已清空画线");
+        renderHud(state.lastBar, null, "已清空当前标的画线");
         return;
       }
       state.tool = tool;
@@ -735,7 +1113,8 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
     },
 
     applyTheme() {
-      const c = getThemeColors();
+      if (destroyed) return;
+      const c = colors = getThemeColors();
       chart.applyOptions({
         layout: {
           background: { type: "solid", color: c.bg },
@@ -770,15 +1149,23 @@ export function createTradingViewChart(mountEl, hudEl, { onBarClose, includeBoll
           state.bars.map((b) => ({
             time: b._t,
             value: b.volume || 0,
-            color: b.close >= b.open ? withAlpha(c.up, 0.3) : withAlpha(c.down, 0.32)
+            color: b.close >= b.open ? withAlpha(c.up, 0.34) : withAlpha(c.down, 0.34)
           }))
         );
       }
     },
 
     resize() {
+      if (destroyed) return;
+      if (chart.autoSizeActive()) return;
       const r = mountEl.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) chart.resize(r.width, r.height);
+    },
+
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      try { chart.remove(); } catch {}
     }
   };
 }
@@ -787,20 +1174,20 @@ export function drawOiSparkline(canvas, series) {
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
-  const w = Math.max(180, Math.round(rect.width || 240));
-  const h = Math.max(46, Math.round(rect.height || 56));
+  const w = canvas.clientWidth || Math.round(rect.width) || 240;
+  const h = canvas.clientHeight || Math.round(rect.height) || 46;
   canvas.width = w * dpr;
   canvas.height = h * dpr;
   const ctx = canvas.getContext("2d");
   ctx.scale(dpr, dpr);
 
   const style = getComputedStyle(document.documentElement);
-  ctx.fillStyle = style.getPropertyValue("--bg").trim() || "#040304";
+  ctx.fillStyle = style.getPropertyValue("--bg").trim() || "#080808";
   ctx.fillRect(0, 0, w, h);
 
   if (!series || series.length < 2) {
-    ctx.fillStyle = style.getPropertyValue("--muted").trim() || "#7b6068";
-    ctx.font = "10px monospace";
+    ctx.fillStyle = style.getPropertyValue("--muted").trim() || "#c0c0b8";
+    ctx.font = "10.5px ui-monospace, Menlo, monospace";
     ctx.fillText("该合约暂无 24H OI 历史曲线", 8, h / 2 + 3);
     return;
   }
@@ -812,8 +1199,8 @@ export function drawOiSparkline(canvas, series) {
   const pad = 6;
   const isUp = vals[vals.length - 1] >= vals[0];
   const color = isUp
-    ? (style.getPropertyValue("--up").trim() || "#00dc82")
-    : (style.getPropertyValue("--down").trim() || "#ff384c");
+    ? (style.getPropertyValue("--up").trim() || "#35c08f")
+    : (style.getPropertyValue("--down").trim() || "#e06464");
 
   ctx.beginPath();
   vals.forEach((v, i) => {
@@ -823,18 +1210,18 @@ export function drawOiSparkline(canvas, series) {
     else ctx.lineTo(x, y);
   });
   ctx.strokeStyle = color;
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 1.6;
   ctx.stroke();
 
   ctx.lineTo(w - pad, h - pad);
   ctx.lineTo(pad, h - pad);
   ctx.closePath();
-  ctx.fillStyle = isUp ? "rgba(0, 220, 130, 0.14)" : "rgba(255, 56, 76, 0.16)";
+  ctx.fillStyle = withAlpha(color, 0.14);
   ctx.fill();
 
   const chgPct = vals[0] > 0 ? ((vals[vals.length - 1] - vals[0]) / vals[0]) * 100 : 0;
   ctx.fillStyle = color;
-  ctx.font = "bold 9.5px monospace";
+  ctx.font = "bold 9.5px ui-monospace, Menlo, monospace";
   ctx.fillText(`24H ${chgPct >= 0 ? "+" : ""}${chgPct.toFixed(2)}%`, 6, 13);
 }
 
@@ -843,14 +1230,14 @@ export function drawPulseCanvas(canvas, quotes) {
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(280, Math.round(rect.width || 600));
-  const h = Math.max(110, Math.round(rect.height || 135));
+  const h = Math.max(110, Math.round(rect.height || 132));
   canvas.width = w * dpr;
   canvas.height = h * dpr;
   const ctx = canvas.getContext("2d");
   ctx.scale(dpr, dpr);
 
   const style = getComputedStyle(document.documentElement);
-  ctx.fillStyle = style.getPropertyValue("--bg").trim() || "#040304";
+  ctx.fillStyle = style.getPropertyValue("--bg").trim() || "#080808";
   ctx.fillRect(0, 0, w, h);
 
   const sorted = [...(quotes || [])]
@@ -862,20 +1249,168 @@ export function drawPulseCanvas(canvas, quotes) {
   const maxAbs = Math.max(3, ...sorted.map((q) => Math.abs(q.changePercent)));
   const barW = Math.max(3, (w - 16) / sorted.length - 1.5);
 
-  ctx.strokeStyle = style.getPropertyValue("--border-strong").trim() || "#491e28";
+  ctx.strokeStyle = style.getPropertyValue("--border-strong").trim() || "#41413b";
   ctx.beginPath();
   ctx.moveTo(8, midY);
   ctx.lineTo(w - 8, midY);
   ctx.stroke();
 
-  const up = style.getPropertyValue("--up").trim() || "#00dc82";
-  const down = style.getPropertyValue("--down").trim() || "#ff384c";
+  const up = style.getPropertyValue("--up").trim() || "#35c08f";
+  const down = style.getPropertyValue("--down").trim() || "#e06464";
+  const neutral = style.getPropertyValue("--muted").trim() || "#c0c0b8";
 
   sorted.forEach((q, i) => {
     const x = 8 + i * ((w - 16) / sorted.length);
-    const bh = (Math.abs(q.changePercent) / maxAbs) * (h / 2 - 10);
-    ctx.fillStyle = q.changePercent >= 0 ? up : down;
+    const bh = Math.max(1, (Math.abs(q.changePercent) / maxAbs) * (h / 2 - 10));
+    ctx.fillStyle = q.changePercent > 0 ? up : q.changePercent < 0 ? down : neutral;
     if (q.changePercent >= 0) ctx.fillRect(x, midY - bh, barW, bh);
     else ctx.fillRect(x, midY, barW, bh);
   });
+}
+
+/**
+ * Signal history R-multiple / score timeline canvas (B7.6 / Issue #5).
+ * Strictly excludes open/pending samples and renders an explicit empty state when closed sample count === 0.
+ * Every plotted point retains traceable sample metadata (`signalKey`, `barTime`, `exitTime`, `rMultiple`, `cumulativeR`).
+ */
+export function drawSignalHistoryCanvas(canvas, history = [], closedSamples = 0, { tzMode = "local" } = {}) {
+  if (!canvas) return { drawnCount: 0, points: [] };
+  const dpr = (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1;
+  const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : { width: 290, height: 92 };
+  const w = Math.max(220, Math.round(rect.width || 290));
+  const h = Math.max(84, Math.round(rect.height || 92));
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const style = typeof getComputedStyle === "function" && typeof document !== "undefined"
+    ? getComputedStyle(document.documentElement)
+    : { getPropertyValue: () => "" };
+  ctx.fillStyle = style.getPropertyValue("--bg").trim() || "#080808";
+  ctx.fillRect(0, 0, w, h);
+
+  // Strictly require closed samples with finite non-null rMultiple / r (NEVER coerce null -> 0!)
+  const rawList = Array.isArray(history) ? history : [];
+  const points = rawList
+    .filter((p) => {
+      if (!p || typeof p !== "object") return false;
+      if (p.status === "open") return false;
+      const rv = p.rMultiple !== undefined ? p.rMultiple : p.r;
+      return rv !== null && rv !== undefined && rv !== "" && Number.isFinite(Number(rv));
+    })
+    .map((p, idx) => {
+      const r = Number(p.rMultiple !== undefined ? p.rMultiple : p.r);
+      const t = p.exitTime ?? p.barTime ?? p.time ?? null;
+      return {
+        index: p.index ?? idx + 1,
+        signalKey: p.signalKey || p.key || (p.id && p.barTime ? `${p.id}:${p.barTime}` : `pt-${idx + 1}`),
+        barTime: p.barTime ?? p.time ?? null,
+        exitTime: p.exitTime ?? null,
+        time: t,
+        direction: p.direction || "",
+        outcome: p.outcome || "",
+        r,
+        cumulativeR: p.cumulativeR !== undefined && p.cumulativeR !== null && Number.isFinite(Number(p.cumulativeR)) ? Number(p.cumulativeR) : null
+      };
+    });
+
+  const effectiveClosed = Number.isFinite(Number(closedSamples)) && Number(closedSamples) > 0
+    ? Number(closedSamples)
+    : points.length;
+
+  if (effectiveClosed <= 0 || points.length === 0) {
+    ctx.fillStyle = style.getPropertyValue("--muted").trim() || "#c0c0b8";
+    ctx.font = "11px -apple-system, PingFang SC, sans-serif";
+    ctx.fillText("尚无已评估样本，暂不绘制收益曲线", 10, h / 2 + 4);
+    canvas.title = "尚无已评估样本";
+    if (canvas.dataset) canvas.dataset.pointCount = "0";
+    return { drawnCount: 0, points: [] };
+  }
+
+  let runningCum = 0;
+  const cumPts = points.map((p) => {
+    runningCum = Number((runningCum + p.r).toFixed(2));
+    const cum = p.cumulativeR !== null ? p.cumulativeR : runningCum;
+    return { ...p, cum };
+  });
+  const finalCum = cumPts[cumPts.length - 1].cum;
+  const vals = [0, ...cumPts.map((p) => p.cum)];
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = maxV - minV || 1;
+  const padL = 12;
+  const padR = 12;
+  const padT = 18;
+  const padB = 18;
+  const plotW = Math.max(40, w - padL - padR);
+  const plotH = Math.max(24, h - padT - padB);
+
+  const zeroY = padT + ((maxV - 0) / span) * plotH;
+  ctx.strokeStyle = style.getPropertyValue("--border-strong").trim() || "#41413b";
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(padL, zeroY);
+  ctx.lineTo(w - padR, zeroY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const up = style.getPropertyValue("--up").trim() || "#35c08f";
+  const down = style.getPropertyValue("--down").trim() || "#e06464";
+  const muted = style.getPropertyValue("--muted").trim() || "#c0c0b8";
+  const lineColor = finalCum >= 0 ? up : down;
+
+  const xOf = (idx) => padL + (cumPts.length === 1 ? 0.5 : idx / (cumPts.length - 1)) * plotW;
+  const yOf = (v) => padT + ((maxV - v) / span) * plotH;
+
+  ctx.strokeStyle = lineColor;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  if (cumPts.length === 1) {
+    ctx.moveTo(padL, zeroY);
+    ctx.lineTo(xOf(0), yOf(cumPts[0].cum));
+  } else {
+    cumPts.forEach((p, idx) => {
+      const x = xOf(idx);
+      const y = yOf(p.cum);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+  }
+  ctx.stroke();
+
+  cumPts.forEach((p, idx) => {
+    const x = xOf(idx);
+    const y = yOf(p.cum);
+    ctx.fillStyle = p.r >= 0 ? up : down;
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  ctx.fillStyle = lineColor;
+  ctx.font = "bold 10px ui-monospace, Menlo, monospace";
+  ctx.fillText(`累计 ${finalCum >= 0 ? "+" : ""}${finalCum.toFixed(2)}R (${cumPts.length} 笔已结束)`, padL, 12);
+
+  // Traceable time ticks at bottom edge
+  const firstTime = cumPts[0]?.time;
+  const lastTime = cumPts[cumPts.length - 1]?.time;
+  ctx.fillStyle = muted;
+  ctx.font = "9px ui-monospace, Menlo, monospace";
+  if (firstTime) {
+    ctx.fillText(formatTimestamp(firstTime, { tzMode, style: "mdhm" }), padL, h - 4);
+  }
+  if (lastTime && cumPts.length > 1) {
+    const endLbl = formatTimestamp(lastTime, { tzMode, style: "mdhm" });
+    ctx.fillText(endLbl, Math.max(padL + 64, w - padR - 66), h - 4);
+  }
+
+  canvas.title = cumPts
+    .map((p) => `#${p.index} ${formatTimestamp(p.time, { tzMode, style: "datetime" })} [${p.signalKey}] ${p.r >= 0 ? "+" : ""}${p.r}R → 累计 ${p.cum >= 0 ? "+" : ""}${p.cum}R`)
+    .join("\n");
+  if (canvas.dataset) {
+    canvas.dataset.pointCount = String(cumPts.length);
+    canvas.dataset.cumulativeR = String(finalCum);
+  }
+  return { drawnCount: cumPts.length, points: cumPts, cumulativeR: finalCum };
 }
